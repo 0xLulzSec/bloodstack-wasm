@@ -1,0 +1,249 @@
+namespace bloodstack_wasm
+
+fn demo_policy() -> Policy {
+    let policy = Policy.new()
+    let _ = policy.allow_fs_read("/data")
+    let _ = policy.allow_fs_list("/data")
+    let _ = policy.deny(Action.FsRead, "/data/secrets")
+    let _ = policy.allow_net_connect("*.example.com:443")
+    let _ = policy.allow_env("APP_*")
+    policy
+}
+
+fn demo_sandbox() -> Sandbox {
+    Sandbox.new(demo_policy(), Limits.default(), 1000)
+}
+
+test "default deny with no rules" {
+    let sandbox = Sandbox.new(Policy.new(), Limits.default(), 0)
+    let decision = sandbox.check(Action.FsRead, "/data/x", 1, 0)
+    assert !decision.allowed
+    assert decision.reason == "default_deny"
+    assert decision.rule_index == -1
+}
+
+test "fs prefix allows inside, refuses sibling prefix" {
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.FsRead, "/data", 1, 1001).allowed
+    assert sandbox.check(Action.FsRead, "/data/a/b.txt", 1, 1002).allowed
+    let sibling = sandbox.check(Action.FsRead, "/database/x", 1, 1003)
+    assert !sibling.allowed
+    assert sibling.reason == "default_deny"
+}
+
+test "read grant does not imply write or list beyond grant" {
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.FsList, "/data", 0, 1001).allowed
+    assert !sandbox.check(Action.FsWrite, "/data/x", 1, 1002).allowed
+}
+
+test "deny rule beats allow regardless of order" {
+    let sandbox = demo_sandbox()
+    let decision = sandbox.check(Action.FsRead, "/data/secrets/key.pem", 1, 1001)
+    assert !decision.allowed
+    assert decision.reason == "denied_by_rule"
+    assert decision.rule_index == 2
+
+    let policy = Policy.new()
+    let _ = policy.deny(Action.FsRead, "/data/secrets")
+    let _ = policy.allow_fs_read("/data")
+    let flipped = Sandbox.new(policy, Limits.default(), 0)
+    assert !flipped.check(Action.FsRead, "/data/secrets/key.pem", 1, 0).allowed
+    assert flipped.check(Action.FsRead, "/data/ok.txt", 1, 1).allowed
+}
+
+test "traversal and relative paths denied before rules" {
+    let policy = Policy.new()
+    let _ = policy.allow(Action.FsRead, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    let traversal = sandbox.check(Action.FsRead, "/data/../etc/passwd", 1, 0)
+    assert !traversal.allowed
+    assert traversal.reason == "path_traversal"
+    assert sandbox.check(Action.FsRead, "etc/passwd", 1, 1).reason == "relative_path"
+    assert sandbox.check(Action.FsRead, "/data/./x", 1, 2).reason == "dot_segment"
+    assert sandbox.check(Action.FsRead, "/data\\x", 1, 3).reason == "backslash_in_path"
+    assert sandbox.check(Action.FsRead, "", 1, 4).reason == "empty_resource"
+}
+
+test "root prefix and trailing slash patterns" {
+    let policy = Policy.new()
+    let _ = policy.allow_fs_read("/data/")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.FsRead, "/data/x", 1, 0).allowed
+
+    let root_policy = Policy.new()
+    let _ = root_policy.allow_fs_read("/")
+    let root = Sandbox.new(root_policy, Limits.default(), 0)
+    assert root.check(Action.FsRead, "/anything/at/all", 1, 0).allowed
+}
+
+test "net wildcard host and port pinning" {
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.NetConnect, "api.example.com:443", 1, 1001).allowed
+    assert sandbox.check(Action.NetConnect, "deep.api.example.com:443", 1, 1002).allowed
+    assert !sandbox.check(Action.NetConnect, "example.com:443", 1, 1003).allowed
+    assert !sandbox.check(Action.NetConnect, "api.example.com:22", 1, 1004).allowed
+    assert !sandbox.check(Action.NetConnect, "api.example.com", 1, 1005).allowed
+    assert !sandbox.check(Action.NetConnect, "notexample.com:443", 1, 1006).allowed
+}
+
+test "net host matching is case-insensitive, exact host works" {
+    let policy = Policy.new()
+    let _ = policy.allow_net_connect("API.Example.COM")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "api.example.com:8443", 1, 0).allowed
+    assert !sandbox.check(Action.NetConnect, "other.example.com:8443", 1, 1).allowed
+    assert !sandbox.check(Action.NetListen, "api.example.com:8443", 1, 2).allowed
+}
+
+test "metadata endpoints denied even under wildcard allow" {
+    let policy = Policy.new()
+    let _ = policy.allow(Action.NetConnect, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    let ip = sandbox.check(Action.NetConnect, "169.254.169.254:80", 1, 0)
+    assert !ip.allowed
+    assert ip.reason == "metadata_endpoint"
+    assert sandbox.check(Action.NetConnect, "metadata.google.internal:80", 1, 1).reason == "metadata_endpoint"
+    assert sandbox.check(Action.NetConnect, "example.com:443", 1, 2).allowed
+}
+
+test "malformed hosts and ports denied" {
+    let policy = Policy.new()
+    let _ = policy.allow(Action.NetConnect, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "user@example.com:443", 1, 0).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "example.com/path:443", 1, 1).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "example.com:0", 1, 2).reason == "bad_port"
+    assert sandbox.check(Action.NetConnect, "example.com:65536", 1, 3).reason == "bad_port"
+    assert sandbox.check(Action.NetConnect, "example.com:https", 1, 4).reason == "bad_port"
+    assert sandbox.check(Action.NetConnect, "[::1]:8080", 1, 5).allowed
+}
+
+test "env prefix and exact patterns" {
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.EnvRead, "APP_REGION", 0, 1001).allowed
+    assert !sandbox.check(Action.EnvRead, "APPLICATION_KEY", 0, 1002).allowed
+    assert !sandbox.check(Action.EnvRead, "AWS_SECRET_ACCESS_KEY", 0, 1003).allowed
+
+    let policy = Policy.new()
+    let _ = policy.allow_env("HOME")
+    let exact = Sandbox.new(policy, Limits.default(), 0)
+    assert exact.check(Action.EnvRead, "HOME", 0, 0).allowed
+    assert !exact.check(Action.EnvRead, "HOME_DIR", 0, 1).allowed
+    assert exact.check(Action.EnvRead, "9BAD", 0, 2).reason == "bad_env_name"
+    assert exact.check(Action.EnvRead, "HAS-DASH", 0, 3).reason == "bad_env_name"
+}
+
+test "malformed patterns are refused at policy build time" {
+    let policy = Policy.new()
+    assert !policy.allow_fs_read("relative/path")
+    assert !policy.allow_fs_read("")
+    assert !policy.allow_fs_read("/data/../etc")
+    assert !policy.allow_env("9BAD")
+    assert !policy.allow_net_connect("example.com:99999")
+    assert policy.rules.len() == 0
+    assert policy.allow_fs_read("/data")
+    assert policy.rules.len() == 1
+}
+
+test "op budget counts only allowed operations" {
+    let limits = Limits { max_ops: 2, ..Limits.unlimited() }
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    assert !sandbox.check(Action.FsRead, "/etc/passwd", 1, 0).allowed
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 1).allowed
+    assert sandbox.check(Action.FsRead, "/data/b", 1, 2).allowed
+    let third = sandbox.check(Action.FsRead, "/data/c", 1, 3)
+    assert !third.allowed
+    assert third.reason == "op_budget_exceeded"
+    assert sandbox.ops_used == 2
+    assert sandbox.ops_remaining() == 0
+}
+
+test "byte budgets per op and in total" {
+    let limits = Limits { max_bytes_total: 100, max_bytes_per_op: 60, ..Limits.unlimited() }
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    let big = sandbox.check(Action.FsRead, "/data/a", 61, 0)
+    assert !big.allowed
+    assert big.reason == "op_too_large"
+    assert sandbox.check(Action.FsRead, "/data/a", 60, 1).allowed
+    let over = sandbox.check(Action.FsRead, "/data/b", 41, 2)
+    assert !over.allowed
+    assert over.reason == "byte_budget_exceeded"
+    assert sandbox.check(Action.FsRead, "/data/b", 40, 3).allowed
+    assert sandbox.bytes_used == 100
+    assert sandbox.bytes_remaining() == 0
+}
+
+test "deadline and clock regression" {
+    let limits = Limits { deadline_ms: 100, ..Limits.unlimited() }
+    let sandbox = Sandbox.new(demo_policy(), limits, 1000)
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 1100).allowed
+    let late = sandbox.check(Action.FsRead, "/data/b", 1, 1101)
+    assert !late.allowed
+    assert late.reason == "deadline_exceeded"
+
+    let fresh = Sandbox.new(demo_policy(), Limits.unlimited(), 1000)
+    assert fresh.check(Action.FsRead, "/data/a", 1, 1005).allowed
+    let backwards = fresh.check(Action.FsRead, "/data/b", 1, 1004)
+    assert !backwards.allowed
+    assert backwards.reason == "clock_regression"
+}
+
+test "audit log records every check in order" {
+    let sandbox = demo_sandbox()
+    let _ = sandbox.check(Action.FsRead, "/data/a", 10, 1001)
+    let _ = sandbox.check(Action.FsRead, "/etc/passwd", 10, 1002)
+    let _ = sandbox.check(Action.EnvRead, "APP_X", 0, 1003)
+    assert sandbox.audit.len() == 3
+    assert sandbox.allowed_count() == 2
+    assert sandbox.denied_count() == 1
+    assert sandbox.audit[0].seq == 1
+    assert sandbox.audit[2].seq == 3
+    assert sandbox.audit[1].reason == "default_deny"
+    let rendered = sandbox.render_audit()
+    assert rendered.contains("1|1001|fs.read|allow|allowed_by_rule|10|/data/a\n")
+    assert rendered.contains("2|1002|fs.read|deny|default_deny|10|/etc/passwd\n")
+    assert rendered.contains("3|1003|env.read|allow|allowed_by_rule|0|APP_X\n")
+}
+
+test "audit rendering escapes separators and line breaks" {
+    let sandbox = demo_sandbox()
+    let _ = sandbox.check(Action.FsRead, "/data/a|b\nc", 1, 1001)
+    let rendered = sandbox.render_audit()
+    assert rendered.contains("/data/a%7Cb%0Ac\n")
+    assert rendered.split("\n").len() == 2
+}
+
+test "full audit log denies instead of dropping records" {
+    let limits = Limits { max_audit_entries: 2, ..Limits.unlimited() }
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 0).allowed
+    assert sandbox.check(Action.FsRead, "/data/b", 1, 1).allowed
+    let third = sandbox.check(Action.FsRead, "/data/c", 1, 2)
+    assert !third.allowed
+    assert third.reason == "audit_full"
+    assert sandbox.audit.len() == 2
+    assert sandbox.audit_dropped == 1
+    assert sandbox.ops_used == 2
+}
+
+test "unlimited limits never trip on volume" {
+    let sandbox = Sandbox.new(demo_policy(), Limits.unlimited(), 0)
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        assert sandbox.check(Action.FsRead, "/data/a", 1000000, i).allowed
+        i = i + 1
+    }
+    assert sandbox.ops_used == 500
+    assert sandbox.bytes_remaining() == 18446744073709551615
+}
+
+test "action codes round-trip and guest ABI agrees" {
+    assert Action.FsRead.code() == 1
+    assert Action.EnvRead.code() == 6
+    assert action_from_code(4) is .Some(Action.NetConnect)
+    assert action_from_code(0) is .None
+    assert action_from_code(7) is .None
+    assert Action.NetListen.name() == "net.listen"
+}

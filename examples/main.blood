@@ -1,0 +1,37 @@
+namespace bloodstack_wasm
+
+// Example host: grant a guest read access to one data directory, one
+// API host on port 443, and APP_-prefixed environment variables, then
+// run a short script of attempted operations through the sandbox.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let policy = Policy.new()
+    let _ = policy.allow_fs_read("/data")
+    let _ = policy.allow_fs_list("/data")
+    let _ = policy.deny(Action.FsRead, "/data/secrets")
+    let _ = policy.allow_net_connect("*.example.com:443")
+    let _ = policy.allow_env("APP_*")
+
+    let sandbox = Sandbox.new(policy, Limits.default(), 1000)
+    let attempts: Vec<(Action, str, u64)> = [
+        (Action.FsRead, "/data/report.csv", 2048),
+        (Action.FsRead, "/data/secrets/key.pem", 512),
+        (Action.FsRead, "/etc/passwd", 512),
+        (Action.FsWrite, "/data/report.csv", 128),
+        (Action.FsRead, "/data/../etc/passwd", 512),
+        (Action.NetConnect, "api.example.com:443", 4096),
+        (Action.NetConnect, "api.example.com:22", 4096),
+        (Action.NetConnect, "169.254.169.254:80", 4096),
+        (Action.EnvRead, "APP_REGION", 0),
+        (Action.EnvRead, "AWS_SECRET_ACCESS_KEY", 0),
+    ]
+    let at: u64 = 1000
+    for attempt in attempts {
+        at = at + 10
+        let decision = sandbox.check(attempt.0, attempt.1, attempt.2, at)
+        let verdict = if decision.allowed { "allow" } else { "deny " }
+        std.sys.Stdio.write_out("${verdict} ${attempt.0.name()} ${attempt.1} (${decision.reason})\n")?
+    }
+    std.sys.Stdio.write_out("allowed=${sandbox.allowed_count()} denied=${sandbox.denied_count()} bytes_used=${sandbox.bytes_used} ops_remaining=${sandbox.ops_remaining()} bytes_remaining=${sandbox.bytes_remaining()}\n")?
+    std.sys.Stdio.write_out("audit:\n${sandbox.render_audit()}")?
+}

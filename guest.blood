@@ -1,0 +1,19 @@
+namespace bloodstack_wasm
+
+// Guest-side ABI surface. When this package is compiled for
+// wasm32-unknown-unknown as a cdylib, these two exports are the whole
+// boundary: plain integers in and out, no host imports, so a host can
+// instantiate the module with an empty import object and probe the
+// policy vocabulary before wiring real capabilities. The stateful
+// Sandbox itself lives host-side; a guest never grades its own work.
+
+/// ABI version of the exported surface.
+@export("sandbox_abi_version")
+pub fn sandbox_abi_version() -> i32 { 1 }
+
+/// 1 when code names a known Action (see Action.code), else 0.
+@export("sandbox_action_valid")
+pub fn sandbox_action_valid(code: i32) -> i32 {
+    if code < 1 { return 0 }
+    if action_from_code(code.to_u64()) is .Some(_) { 1 } else { 0 }
+}

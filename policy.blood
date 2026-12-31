@@ -1,0 +1,572 @@
+namespace bloodstack_wasm
+
+// Capability-based sandbox policy engine in pure Blood.
+//
+// A host that runs an untrusted WebAssembly guest decides every host
+// call the guest attempts: read this path, connect to that host, read
+// this environment variable. This package is that decision point. It
+// performs no I/O of its own and holds no ambient authority: the host
+// builds a Policy, wraps it in a Sandbox with resource Limits, and
+// asks check() before servicing each guest request. Only an allowed
+// Decision may proceed to the real filesystem, socket, or environment.
+//
+// Semantics are fail-closed throughout:
+//   - the default verdict is deny;
+//   - a matching deny rule beats every allow rule, in any order;
+//   - malformed resources (relative paths, ".." segments, userinfo in
+//     a host, bad ports, bad environment names) are denied before any
+//     rule is consulted, so a broad allow can never bless them;
+//   - the cloud metadata endpoints are denied unconditionally;
+//   - resource limits (operation count, byte budgets, deadline) are
+//     checked before rules, and only allowed operations consume budget;
+//   - every check is appended to a bounded audit log, and a full log
+//     denies further checks rather than dropping records silently.
+
+/// A host operation a guest may attempt.
+@derive(Copy, Eq)
+pub enum Action {
+    FsRead
+    FsWrite
+    FsList
+    NetConnect
+    NetListen
+    EnvRead
+}
+
+/// Stable wire name for an action, used in audit lines.
+pub fn Action.name(a: Action) -> str {
+    match a {
+        Action.FsRead => "fs.read",
+        Action.FsWrite => "fs.write",
+        Action.FsList => "fs.list",
+        Action.NetConnect => "net.connect",
+        Action.NetListen => "net.listen",
+        Action.EnvRead => "env.read",
+    }
+}
+
+/// Numeric code for an action, for hosts that pass codes across an ABI.
+pub fn Action.code(a: Action) -> u64 {
+    match a {
+        Action.FsRead => 1,
+        Action.FsWrite => 2,
+        Action.FsList => 3,
+        Action.NetConnect => 4,
+        Action.NetListen => 5,
+        Action.EnvRead => 6,
+    }
+}
+
+/// Inverse of Action.code; None for any other code.
+pub fn action_from_code(code: u64) -> Option<Action> {
+    if code == 1 { return .Some(Action.FsRead) }
+    if code == 2 { return .Some(Action.FsWrite) }
+    if code == 3 { return .Some(Action.FsList) }
+    if code == 4 { return .Some(Action.NetConnect) }
+    if code == 5 { return .Some(Action.NetListen) }
+    if code == 6 { return .Some(Action.EnvRead) }
+    .None
+}
+
+fn is_fs(a: Action) -> bool {
+    a == Action.FsRead || a == Action.FsWrite || a == Action.FsList
+}
+
+fn is_net(a: Action) -> bool {
+    a == Action.NetConnect || a == Action.NetListen
+}
+
+/// Whether a rule grants or refuses the operations it matches.
+@derive(Copy, Eq)
+pub enum Effect {
+    Allow
+    Deny
+}
+
+/// One allow or deny rule. Pattern syntax depends on the action kind:
+/// filesystem patterns are absolute path prefixes ("/data" matches
+/// "/data" and "/data/x", never "/database"); network patterns are
+/// "host", "host:port", "*.suffix", "*.suffix:port", or "*";
+/// environment patterns are an exact name, a "PREFIX*" prefix, or "*".
+pub struct Rule {
+    pub effect: Effect
+    pub action: Action
+    pub pattern: str
+}
+
+/// An ordered rule set. Order only picks which matching rule is named
+/// in the Decision; it never changes the verdict, because deny wins.
+pub struct Policy {
+    pub rules: Vec<Rule>
+}
+
+pub fn Policy.new() -> Policy {
+    Policy { rules: Vec.new<Rule>() }
+}
+
+/// Add a rule. Returns false, adding nothing, when the pattern is
+/// empty or malformed for the action kind, so a policy can never
+/// carry a rule that matches by accident.
+pub fn Policy.add(mut p: Policy, effect: Effect, action: Action, pattern: str) -> bool {
+    if !valid_pattern(action, pattern) { return false }
+    p.rules.push(Rule { effect: effect, action: action, pattern: pattern.clone() })
+    true
+}
+
+pub fn Policy.allow(mut p: Policy, action: Action, pattern: str) -> bool {
+    p.add(Effect.Allow, action, pattern)
+}
+
+pub fn Policy.deny(mut p: Policy, action: Action, pattern: str) -> bool {
+    p.add(Effect.Deny, action, pattern)
+}
+
+pub fn Policy.allow_fs_read(mut p: Policy, prefix: str) -> bool {
+    p.allow(Action.FsRead, prefix)
+}
+
+pub fn Policy.allow_fs_write(mut p: Policy, prefix: str) -> bool {
+    p.allow(Action.FsWrite, prefix)
+}
+
+pub fn Policy.allow_fs_list(mut p: Policy, prefix: str) -> bool {
+    p.allow(Action.FsList, prefix)
+}
+
+pub fn Policy.allow_net_connect(mut p: Policy, host_pattern: str) -> bool {
+    p.allow(Action.NetConnect, host_pattern)
+}
+
+pub fn Policy.allow_net_listen(mut p: Policy, host_pattern: str) -> bool {
+    p.allow(Action.NetListen, host_pattern)
+}
+
+pub fn Policy.allow_env(mut p: Policy, name_pattern: str) -> bool {
+    p.allow(Action.EnvRead, name_pattern)
+}
+
+/// Resource ceilings for one sandbox session. A zero field means no
+/// ceiling for that dimension; Limits.default() sets finite values.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_ops: u64
+    pub max_bytes_total: u64
+    pub max_bytes_per_op: u64
+    pub deadline_ms: u64
+    pub max_audit_entries: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_ops: 10000,
+        max_bytes_total: 16777216,
+        max_bytes_per_op: 1048576,
+        deadline_ms: 30000,
+        max_audit_entries: 10000,
+    }
+}
+
+/// No ceilings at all. Rules and validation still apply.
+pub fn Limits.unlimited() -> Limits {
+    Limits {
+        max_ops: 0,
+        max_bytes_total: 0,
+        max_bytes_per_op: 0,
+        deadline_ms: 0,
+        max_audit_entries: 0,
+    }
+}
+
+/// The verdict for one check. rule_index names the deciding rule in
+/// Policy.rules, or -1 when validation, a limit, or the default deny
+/// decided. seq is the audit sequence number of this check.
+pub struct Decision {
+    pub allowed: bool
+    pub reason: str
+    pub rule_index: i64
+    pub seq: u64
+}
+
+/// One audit record: every check, allowed or not, in order.
+pub struct AuditEntry {
+    pub seq: u64
+    pub at_ms: u64
+    pub action: Action
+    pub resource: str
+    pub bytes: u64
+    pub allowed: bool
+    pub reason: str
+}
+
+/// A policy plus limits plus the running usage and audit log for one
+/// guest session. One Sandbox per guest instance; never share one
+/// across guests, or budgets and audit trails would blend.
+pub struct Sandbox {
+    pub policy: Policy
+    pub limits: Limits
+    pub started_ms: u64
+    pub ops_used: u64
+    pub bytes_used: u64
+    pub audit: Vec<AuditEntry>
+    pub audit_dropped: u64
+    priv next_seq: u64
+    priv last_ms: u64
+}
+
+pub fn Sandbox.new(policy: Policy, limits: Limits, started_ms: u64) -> Sandbox {
+    Sandbox {
+        policy: policy.clone(),
+        limits: limits,
+        started_ms: started_ms,
+        ops_used: 0,
+        bytes_used: 0,
+        audit: Vec.new<AuditEntry>(),
+        audit_dropped: 0,
+        next_seq: 1,
+        last_ms: started_ms,
+    }
+}
+
+/// Decide one guest request. bytes is the size the operation would
+/// move (read length, write length, payload size; 0 when not
+/// applicable) and at_ms is the host clock reading for this check.
+/// The host must service the request only when decision.allowed.
+pub fn Sandbox.check(mut s: Sandbox, action: Action, resource: str, bytes: u64, at_ms: u64) -> Decision {
+    let seq = s.next_seq
+    s.next_seq = s.next_seq + 1
+
+    let verdict = s.evaluate(action, resource, bytes, at_ms)
+    let allowed = verdict.0
+    let reason = verdict.1
+    let rule_index = verdict.2
+
+    // A full audit log denies: the record of a check is part of the
+    // security contract, so checks stop instead of going unrecorded.
+    let audit_full = s.limits.max_audit_entries > 0
+        && s.audit.len() >= s.limits.max_audit_entries
+    if audit_full {
+        s.audit_dropped = s.audit_dropped + 1
+        return Decision { allowed: false, reason: "audit_full", rule_index: -1, seq: seq }
+    }
+
+    if allowed {
+        s.ops_used = s.ops_used + 1
+        s.bytes_used = s.bytes_used + bytes
+    }
+    if at_ms > s.last_ms { s.last_ms = at_ms }
+    s.audit.push(AuditEntry {
+        seq: seq,
+        at_ms: at_ms,
+        action: action,
+        resource: resource.clone(),
+        bytes: bytes,
+        allowed: allowed,
+        reason: reason.clone(),
+    })
+    Decision { allowed: allowed, reason: reason, rule_index: rule_index, seq: seq }
+}
+
+// The pure verdict, before audit bookkeeping: (allowed, reason, rule).
+fn Sandbox.evaluate(s: Sandbox, action: Action, resource: str, bytes: u64, at_ms: u64) -> (bool, str, i64) {
+    // 1. Shape validation. Malformed resources never reach the rules.
+    let shape = validate_resource(action, resource)
+    if !shape.is_empty() { return (false, shape, -1) }
+
+    // 2. Clock and resource limits.
+    if at_ms < s.last_ms { return (false, "clock_regression", -1) }
+    if s.limits.deadline_ms > 0 && at_ms - s.started_ms > s.limits.deadline_ms {
+        return (false, "deadline_exceeded", -1)
+    }
+    if s.limits.max_ops > 0 && s.ops_used >= s.limits.max_ops {
+        return (false, "op_budget_exceeded", -1)
+    }
+    if s.limits.max_bytes_per_op > 0 && bytes > s.limits.max_bytes_per_op {
+        return (false, "op_too_large", -1)
+    }
+    if s.limits.max_bytes_total > 0 && s.bytes_used + bytes > s.limits.max_bytes_total {
+        return (false, "byte_budget_exceeded", -1)
+    }
+
+    // 3. Rules: any matching deny wins; else any matching allow;
+    //    else the default deny.
+    let allow_index = first_match(s.policy, Effect.Allow, action, resource)
+    let deny_index = first_match(s.policy, Effect.Deny, action, resource)
+    if deny_index >= 0 { return (false, "denied_by_rule", deny_index) }
+    if allow_index >= 0 { return (true, "allowed_by_rule", allow_index) }
+    (false, "default_deny", -1)
+}
+
+fn first_match(policy: Policy, effect: Effect, action: Action, resource: str) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i >= policy.rules.len() { break }
+        let rule = policy.rules[i]
+        if rule.effect == effect && rule.action == action
+            && pattern_matches(action, rule.pattern, resource) {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// Remaining operation budget; the ceiling itself when unlimited.
+pub fn Sandbox.ops_remaining(s: Sandbox) -> u64 {
+    if s.limits.max_ops == 0 { return 18446744073709551615 }
+    if s.ops_used >= s.limits.max_ops { return 0 }
+    s.limits.max_ops - s.ops_used
+}
+
+/// Remaining byte budget; the ceiling itself when unlimited.
+pub fn Sandbox.bytes_remaining(s: Sandbox) -> u64 {
+    if s.limits.max_bytes_total == 0 { return 18446744073709551615 }
+    if s.bytes_used >= s.limits.max_bytes_total { return 0 }
+    s.limits.max_bytes_total - s.bytes_used
+}
+
+pub fn Sandbox.allowed_count(s: Sandbox) -> u64 {
+    count_verdict(s, true)
+}
+
+pub fn Sandbox.denied_count(s: Sandbox) -> u64 {
+    count_verdict(s, false)
+}
+
+fn count_verdict(s: Sandbox, allowed: bool) -> u64 {
+    let n: u64 = 0
+    for entry in s.audit {
+        if entry.allowed == allowed { n = n + 1 }
+    }
+    n
+}
+
+/// The audit log as newline-terminated pipe-separated lines:
+/// seq|at_ms|action|allow-or-deny|reason|bytes|resource
+/// Pipes, percent signs, and line breaks inside fields are
+/// percent-escaped, so one record is always exactly one line.
+pub fn Sandbox.render_audit(s: Sandbox) -> str {
+    let out = ""
+    for entry in s.audit {
+        let verdict = if entry.allowed { "allow" } else { "deny" }
+        out.push("${entry.seq}|${entry.at_ms}|${entry.action.name()}|${verdict}|${escape_field(entry.reason)}|${entry.bytes}|${escape_field(entry.resource)}\n")
+    }
+    out
+}
+
+fn escape_field(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 37 { buf.push_str("%25") }
+        else if b == 124 { buf.push_str("%7C") }
+        else if b == 10 { buf.push_str("%0A") }
+        else if b == 13 { buf.push_str("%0D") }
+        else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? text.clone()
+}
+
+// ---------- validation ----------
+
+// Empty string means well-formed; otherwise the deny reason.
+fn validate_resource(action: Action, resource: str) -> str {
+    if resource.is_empty() { return "empty_resource" }
+    if has_byte(resource, 0) { return "nul_in_resource" }
+    if is_fs(action) { return validate_path(resource) }
+    if is_net(action) { return validate_host_port(resource) }
+    validate_env_name(resource)
+}
+
+fn valid_pattern(action: Action, pattern: str) -> bool {
+    if pattern.is_empty() || has_byte(pattern, 0) { return false }
+    if pattern == "*" { return true }
+    if is_fs(action) { return validate_path(pattern).is_empty() }
+    if is_net(action) {
+        let host = host_part(pattern)
+        let rest = if host.starts_with("*.") { host[2..host.len()].clone() } else { host.clone() }
+        if rest.is_empty() { return false }
+        return validate_host_port(pattern).is_empty()
+            || validate_host_port(rest).is_empty() && port_part(pattern).is_empty()
+    }
+    // Environment pattern: a name, or a name prefix ending in '*'.
+    if pattern.ends_with("*") {
+        let prefix = pattern[0..pattern.len() - 1].clone()
+        return !prefix.is_empty() && validate_env_name(prefix).is_empty()
+    }
+    validate_env_name(pattern).is_empty()
+}
+
+fn validate_path(path: str) -> str {
+    if !path.starts_with("/") { return "relative_path" }
+    if has_byte(path, 92) { return "backslash_in_path" }
+    for segment in path.split("/") {
+        if segment == ".." { return "path_traversal" }
+        if segment == "." { return "dot_segment" }
+    }
+    ""
+}
+
+fn validate_env_name(name: str) -> str {
+    if name.is_empty() { return "empty_env_name" }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let upper = b >= 65 && b <= 90
+        let lower = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        if !(upper || lower || digit || b == 95) { return "bad_env_name" }
+        if i == 0 && digit { return "bad_env_name" }
+        i = i + 1
+    }
+    ""
+}
+
+// "host", "host:port", or "[v6literal]:port". Also the unconditional
+// metadata-endpoint refusal, which no allow rule can override.
+fn validate_host_port(resource: str) -> str {
+    if has_byte(resource, 32) || has_byte(resource, 47) || has_byte(resource, 64) {
+        return "bad_host"
+    }
+    let host = host_part(resource)
+    let port = port_part(resource)
+    if host.is_empty() { return "bad_host" }
+    let lowered = lower(host)
+    if lowered == "169.254.169.254" || lowered == "metadata.google.internal" {
+        return "metadata_endpoint"
+    }
+    if !port.is_empty() && !valid_port(port) { return "bad_port" }
+    if port.is_empty() && resource.contains(":") && !resource.starts_with("[") {
+        return "bad_port"
+    }
+    ""
+}
+
+fn valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= port.len() { break }
+        let b = port.byte(i)
+        if b < 48 || b > 57 { return false }
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    value >= 1 && value <= 65535
+}
+
+// Host part of "host:port" / "[v6]:port" / "*.suffix:port"; the whole
+// string when there is no port.
+fn host_part(resource: str) -> str {
+    if resource.starts_with("[") {
+        let close = find_byte(resource, 93)
+        if close >= 0 { return resource[1..close.to_u64()].clone() }
+        return resource.clone()
+    }
+    let colon = find_byte(resource, 58)
+    if colon >= 0 { return resource[0..colon.to_u64()].clone() }
+    resource.clone()
+}
+
+fn port_part(resource: str) -> str {
+    if resource.starts_with("[") {
+        let close = find_byte(resource, 93)
+        if close >= 0 {
+            let idx = close.to_u64()
+            if idx + 1 < resource.len() && resource.byte(idx + 1) == 58 {
+                return resource[idx + 2..resource.len()].clone()
+            }
+            return ""
+        }
+        return ""
+    }
+    let colon = find_byte(resource, 58)
+    if colon >= 0 { return resource[colon.to_u64() + 1..resource.len()].clone() }
+    ""
+}
+
+fn find_byte(text: str, needle: u8) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == needle { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+fn has_byte(text: str, needle: u8) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == needle { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn lower(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? text.clone()
+}
+
+// ---------- matching ----------
+
+fn pattern_matches(action: Action, pattern: str, resource: str) -> bool {
+    if pattern == "*" { return true }
+    if is_fs(action) { return fs_matches(pattern, resource) }
+    if is_net(action) { return net_matches(pattern, resource) }
+    env_matches(pattern, resource)
+}
+
+fn fs_matches(pattern: str, path: str) -> bool {
+    let prefix = strip_trailing_slash(pattern)
+    if prefix == "/" { return path.starts_with("/") }
+    if path == prefix { return true }
+    path.starts_with("${prefix}/")
+}
+
+fn strip_trailing_slash(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end <= 1 { break }
+        if path.byte(end - 1) != 47 { break }
+        end = end - 1
+    }
+    path[0..end].clone()
+}
+
+fn net_matches(pattern: str, resource: str) -> bool {
+    let pattern_port = port_part(pattern)
+    if !pattern_port.is_empty() && pattern_port != port_part(resource) {
+        return false
+    }
+    let pattern_host = lower(host_part(pattern))
+    let host = lower(host_part(resource))
+    if pattern_host.starts_with("*.") {
+        let suffix = pattern_host[1..pattern_host.len()].clone()
+        // "*.example.com" matches "api.example.com" and deeper, but
+        // never the apex "example.com" itself.
+        return host.len() > suffix.len() && host.ends_with(suffix)
+    }
+    pattern_host == host
+}
+
+fn env_matches(pattern: str, name: str) -> bool {
+    if pattern.ends_with("*") {
+        let prefix = pattern[0..pattern.len() - 1].clone()
+        return name.starts_with(prefix)
+    }
+    pattern == name
+}
