@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
+
+## [0.1.0] - 2027-01-01
 
 - Audit verification (2026-12-31 report): fullwidth capital
   and digit folding, checked/saturating byte-budget
@@ -198,8 +200,6 @@
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## 0.1.0
-
 - Capability-based sandbox policy engine in pure Blood: allow/deny
   rules for filesystem prefixes, network hosts with optional port
   pins, and environment name patterns, with deny winning over allow
@@ -215,3 +215,17 @@
   `sandbox_action_valid`) building to a zero-import module on
   `wasm32-unknown-unknown`; example host building and running on
   `wasm32-wasip1`. Measured target results in DESIGN.md.
+
+### Honest limits
+
+- Decisions only: servicing an allowed call is the host
+  runtime's job, and the reference `HostShim` performs no I/O.
+  Symlinks and DNS are judged on what the host presents, byte
+  counts are declared per check, and fuel/memory ceilings must
+  be paired with the runtime's own execution limits; a host
+  that presents a different target than it services, or
+  under-declares chunk sizes, defeats the corresponding budget.
+  IDNA validity is not full UTS46. Nothing here is audited or
+  certified.
+
+Tested with Blood toolchain 0.0.28.
