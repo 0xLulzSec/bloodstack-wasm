@@ -16,6 +16,6 @@ console.log('exports:', JSON.stringify(WebAssembly.Module.exports(module)));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 instance.exports.__wasm_call_ctors();
 console.log('sandbox_abi_version():', instance.exports.sandbox_abi_version());
-for (const code of [0, 1, 2, 3, 4, 5, 6, 7]) {
+for (const code of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
   console.log(`sandbox_action_valid(${code}):`, instance.exports.sandbox_action_valid(code));
 }

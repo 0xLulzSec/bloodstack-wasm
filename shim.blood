@@ -1,0 +1,259 @@
+namespace bloodstack_wasm
+
+// Reference host shim: the enforcement point between an untrusted
+// guest's host imports and the policy engine.
+//
+// The shim owns the Sandbox (the guest never holds it) and turns
+// every guest host call into exactly one policy check with the exact
+// resource and byte count about to be serviced:
+//
+//   - filesystem calls present both the guest-named path and the
+//     symlink-resolved target (check_resolved_path), and service
+//     only Decision.canonical, the canonical resolved path;
+//   - connect calls present the hostname and every resolved address
+//     (check_resolved_connect) and dial only Decision.canonical,
+//     the pinned address -- never re-resolving between check and
+//     dial, which is what makes DNS rebinding fail closed;
+//   - streamed transfers are charged per chunk through repeated
+//     service calls, so a stream that outruns its byte budget stops
+//     mid-stream instead of after the fact;
+//   - stdio is a policy action like any other (Action.StdioWrite),
+//     so stdout/stderr floods hit the same budgets and audit log;
+//   - compute and memory ceilings the policy engine cannot see are
+//     charged here: charge_fuel per runtime epoch (a guest spinning
+//     without host calls still burns fuel), check_memory on growth.
+//     Exhaustion, or an explicit trap(), discards the session:
+//     every later service call denies as instance_discarded and is
+//     still audited. A trapped instance is never reused.
+//
+// One shim per guest instance, never cloned mid-session:
+// Blood's built-in clone() forks the Sandbox, fuel, and memory
+// accounting, so revoking or exhausting one copy does not touch
+// the other (the same holds for cloning a Sandbox directly).
+// There is no accept/stdin/socket-read action: a listen grant
+// authorizes the bind only, and every later direction/chunk of
+// a connection needs its own service call under its own grant.
+//
+// The shim performs no I/O itself: the host runtime supplies the
+// resolved path / resolved addresses (its own filesystem and DNS),
+// and services the call only on an allowed Decision, using
+// Decision.canonical. That split keeps this package pure while
+// making the check-then-service discipline executable and tested
+// instead of documentary.
+pub struct HostShim {
+    priv sandbox: Sandbox
+    priv fuel_left: u64
+    priv fuel_metered: bool
+    priv memory_cap: u64
+    priv memory_used: u64
+}
+
+/// Wrap a Sandbox with compute and memory ceilings. A zero
+/// fuel_budget or memory_cap means no ceiling on that dimension
+/// (the runtime's own limits then stand alone); policy limits
+/// inside the Sandbox apply regardless.
+pub fn HostShim.new(sandbox: Sandbox, fuel_budget: u64, memory_cap: u64) -> HostShim {
+    HostShim {
+        sandbox: sandbox.clone(),
+        fuel_left: fuel_budget,
+        fuel_metered: fuel_budget > 0,
+        memory_cap: memory_cap,
+        memory_used: 0,
+    }
+}
+
+/// Wrap a Sandbox whose guest already holds initial_bytes of
+/// linear memory (a module's declared initial memory). The plain
+/// constructor starts accounting at zero, so a guest whose
+/// initial memory already exceeds the cap would be serviced
+/// until the first growth check; this constructor judges the
+/// initial size up front and discards the session (audited as
+/// memory_exceeded) when it is past the cap. Exactly at the cap
+/// is allowed, mirroring check_memory.
+pub fn HostShim.new_with_initial_memory(sandbox: Sandbox, fuel_budget: u64, memory_cap: u64, initial_bytes: u64) -> HostShim {
+    let shim = HostShim.new(sandbox, fuel_budget, memory_cap)
+    let _ = shim.check_memory(initial_bytes)
+    shim
+}
+
+/// Page-count form of new_with_initial_memory (WASM pages are
+/// 64 KiB): the multiplication is checked inside, so a huge page
+/// count cannot wrap to a small byte count.
+pub fn HostShim.new_with_initial_memory_pages(sandbox: Sandbox, fuel_budget: u64, memory_cap: u64, initial_pages: u64) -> HostShim {
+    let shim = HostShim.new(sandbox, fuel_budget, memory_cap)
+    let _ = shim.check_memory_pages(initial_pages)
+    shim
+}
+
+pub fn HostShim.fuel_left(shim: HostShim) -> u64 { shim.fuel_left }
+
+/// Whether fuel is metered at all: a zero budget at construction
+/// means unmetered, so fuel_left() == 0 alone cannot distinguish
+/// "no ceiling" from "exhausted and discarded".
+pub fn HostShim.fuel_metered(shim: HostShim) -> bool { shim.fuel_metered }
+
+/// True when a metered fuel budget is spent (the session is
+/// discarded at that point; see charge_fuel).
+pub fn HostShim.fuel_exhausted(shim: HostShim) -> bool {
+    shim.fuel_metered && shim.fuel_left == 0
+}
+pub fn HostShim.memory_used(shim: HostShim) -> u64 { shim.memory_used }
+pub fn HostShim.memory_cap(shim: HostShim) -> u64 { shim.memory_cap }
+pub fn HostShim.is_discarded(shim: HostShim) -> bool { shim.sandbox.is_discarded() }
+pub fn HostShim.render_audit(shim: HostShim) -> str { shim.sandbox.render_audit() }
+pub fn HostShim.verify_audit(shim: HostShim) -> bool { shim.sandbox.verify_audit() }
+pub fn HostShim.allowed_count(shim: HostShim) -> u64 { shim.sandbox.allowed_count() }
+pub fn HostShim.denied_count(shim: HostShim) -> u64 { shim.sandbox.denied_count() }
+pub fn HostShim.ops_used(shim: HostShim) -> u64 { shim.sandbox.ops_used() }
+pub fn HostShim.bytes_used(shim: HostShim) -> u64 { shim.sandbox.bytes_used() }
+pub fn HostShim.generation(shim: HostShim) -> u64 { shim.sandbox.generation() }
+pub fn HostShim.audit_len(shim: HostShim) -> u64 { shim.sandbox.audit_len() }
+pub fn HostShim.audit_head(shim: HostShim) -> str { shim.sandbox.audit_head() }
+pub fn HostShim.policy_fingerprint(shim: HostShim) -> str { shim.sandbox.policy_fingerprint() }
+
+/// True when the Decision still names the live grant generation
+/// and this session's audit record for it (no revocation or
+/// discard since the check, not forged/mutated/replayed).
+/// Verify immediately before servicing a Decision that was not
+/// serviced atomically; prefer the _for / consume forms, which
+/// also pin the action and servicing clock.
+pub fn HostShim.decision_current(shim: HostShim, decision: Decision) -> bool {
+    shim.sandbox.decision_current(decision)
+}
+
+/// decision_current pinned to the action about to be serviced
+/// and the servicing clock (deadline included).
+pub fn HostShim.decision_current_for(shim: HostShim, action: Action, decision: Decision, at_ms: u64) -> bool {
+    shim.sandbox.decision_current_for(action, decision, at_ms)
+}
+
+/// One-shot servicing gate: verify and consume the Decision so
+/// it cannot be serviced twice. Call immediately before
+/// servicing a Decision that was not serviced atomically with
+/// its check; false means do not service.
+pub fn HostShim.consume_decision_for(mut shim: HostShim, action: Action, decision: Decision, at_ms: u64) -> bool {
+    shim.sandbox.consume_decision_for(action, decision, at_ms)
+}
+
+/// Revoke a live grant mid-session (narrowing only; see
+/// Sandbox.revoke_allow). Outstanding Decisions go stale.
+/// Revocation applies to this shim only: never clone a live
+/// HostShim/Sandbox, because a clone made before the revocation
+/// forks the session and still carries the revoked grant (see
+/// the header note). Discard every copy if one was made.
+pub fn HostShim.revoke_allow(mut shim: HostShim, action: Action, pattern: str, at_ms: u64) -> u64 {
+    shim.sandbox.revoke_allow(action, pattern, at_ms)
+}
+
+/// Revoke every allow grant for one action mid-session.
+pub fn HostShim.revoke_all_allows(mut shim: HostShim, action: Action, at_ms: u64) -> u64 {
+    shim.sandbox.revoke_all_allows(action, at_ms)
+}
+
+/// Guest filesystem call: requested is the guest-named path,
+/// resolved is the final target after following symlinks, bytes is
+/// this chunk's size. Service Decision.canonical only, per chunk.
+pub fn HostShim.service_fs(mut shim: HostShim, action: Action, requested: str, resolved: str, bytes: u64, at_ms: u64) -> Decision {
+    shim.sandbox.check_resolved_path(action, requested, resolved, bytes, at_ms)
+}
+
+/// Guest connect call: resource is host:port, resolved is every
+/// address the host resolver returned. Dial Decision.canonical (the
+/// pinned address) only; TLS SNI/certificate stay on the hostname.
+pub fn HostShim.service_connect(mut shim: HostShim, resource: str, resolved: Vec<str>, bytes: u64, at_ms: u64) -> Decision {
+    shim.sandbox.check_resolved_connect(resource, resolved, bytes, at_ms)
+}
+
+/// Guest listen call. Wildcard binds and privileged ports need the
+/// explicit grants described in policy.blood; "*" never blesses them.
+pub fn HostShim.service_listen(mut shim: HostShim, resource: str, at_ms: u64) -> Decision {
+    shim.sandbox.check(Action.NetListen, resource, 0, at_ms)
+}
+
+/// Guest environment lookup.
+pub fn HostShim.service_env(mut shim: HostShim, name: str, at_ms: u64) -> Decision {
+    shim.sandbox.check(Action.EnvRead, name, 0, at_ms)
+}
+
+/// Guest environment lookup charged for the value size about to
+/// be handed over, so a large value cannot ride the op budget
+/// alone. Prefer this when the host knows the value length.
+pub fn HostShim.service_env_bytes(mut shim: HostShim, name: str, bytes: u64, at_ms: u64) -> Decision {
+    shim.sandbox.check(Action.EnvRead, name, bytes, at_ms)
+}
+
+/// Guest stdio write of one chunk to "stdout" or "stderr". Charged
+/// per chunk against the same byte budget and audit log as every
+/// other host call, so a stdout flood stops at the budget.
+pub fn HostShim.service_stdio(mut shim: HostShim, stream: str, bytes: u64, at_ms: u64) -> Decision {
+    shim.sandbox.check(Action.StdioWrite, stream, bytes, at_ms)
+}
+
+/// Charge compute fuel for one runtime epoch / instruction slice.
+/// Returns false and discards the session when the budget is spent,
+/// including for a guest that never makes a host call. A zero
+/// budget at construction means fuel is not metered here.
+pub fn HostShim.charge_fuel(mut shim: HostShim, units: u64) -> bool {
+    if shim.sandbox.is_discarded() { return false }
+    if !shim.fuel_metered { return true }
+    if units > shim.fuel_left {
+        shim.fuel_left = 0
+        shim.sandbox.discard_at(shim.sandbox.last_ms(), "fuel_exhausted")
+        return false
+    }
+    shim.fuel_left = shim.fuel_left - units
+    // Spending the budget exactly still exhausts it: the charge
+    // itself was within budget, but no further guest work may be
+    // serviced on a zero balance.
+    if shim.fuel_left == 0 {
+        shim.sandbox.discard_at(shim.sandbox.last_ms(), "fuel_exhausted")
+    }
+    true
+}
+
+/// Account a guest memory size (current linear-memory bytes).
+/// Returns false and discards the session past the cap. A zero cap
+/// at construction means memory is not metered here.
+pub fn HostShim.check_memory(mut shim: HostShim, bytes: u64) -> bool {
+    if shim.sandbox.is_discarded() { return false }
+    shim.memory_used = bytes
+    if shim.memory_cap > 0 && bytes > shim.memory_cap {
+        shim.sandbox.discard_at(shim.sandbox.last_ms(), "memory_exceeded")
+        return false
+    }
+    true
+}
+
+/// Account a guest memory size in WASM pages (64 KiB each), the
+/// unit runtimes actually grow in. The cap comparison is done in
+/// pages (pages > cap / 65536) and the byte accounting saturates,
+/// so a page count near u64::MAX / 65536 cannot wrap the byte
+/// product back under the cap: it discards, audited as
+/// memory_exceeded. A page count whose byte size is exactly the
+/// cap is allowed; one page past a non-multiple cap discards,
+/// because its byte size is past the cap.
+pub fn HostShim.check_memory_pages(mut shim: HostShim, pages: u64) -> bool {
+    if shim.sandbox.is_discarded() { return false }
+    shim.memory_used = if pages > 281474976710655 {
+        18446744073709551615
+    } else {
+        pages * 65536
+    }
+    if shim.memory_cap > 0 && pages > shim.memory_cap / 65536 {
+        shim.sandbox.discard_at(shim.sandbox.last_ms(), "memory_exceeded")
+        return false
+    }
+    true
+}
+
+/// The guest trapped (or exited abnormally): discard the session.
+/// Every later service call denies as instance_discarded; the audit
+/// log survives host-side for inspection.
+pub fn HostShim.trap(mut shim: HostShim) {
+    shim.sandbox.discard_at(shim.sandbox.last_ms(), "trap")
+}
+
+/// Trap with an explicit host clock reading for the audit event.
+pub fn HostShim.trap_at(mut shim: HostShim, at_ms: u64) {
+    shim.sandbox.discard_at(at_ms, "trap")
+}

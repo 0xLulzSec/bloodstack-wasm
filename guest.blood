@@ -7,11 +7,22 @@ namespace bloodstack_wasm
 // policy vocabulary before wiring real capabilities. The stateful
 // Sandbox itself lives host-side; a guest never grades its own work.
 
-/// ABI version of the exported surface.
+/// ABI version of the exported surface. Version 2 adds
+/// Action.StdioWrite (code 7); version 3 adds Action.AuditEvent
+/// (code 8), the host-side audit-event vocabulary word. It is
+/// never a guest service action: check() refuses it, no rule
+/// can name it, and sandbox_action_valid(8) == 1 means only
+/// that the code is known vocabulary, never that a guest may
+/// invoke it or that a host may dispatch it to a service.
+/// Removing or renumbering code 8 is a breaking ABI change:
+/// it needs an explicit owner decision and an ABI version
+/// bump, and must not happen silently.
 @export("sandbox_abi_version")
-pub fn sandbox_abi_version() -> i32 { 1 }
+pub fn sandbox_abi_version() -> i32 { 3 }
 
 /// 1 when code names a known Action (see Action.code), else 0.
+/// Known is not invocable: code 8 (audit.event) is host-only
+/// vocabulary and must never be dispatched as a guest service.
 @export("sandbox_action_valid")
 pub fn sandbox_action_valid(code: i32) -> i32 {
     if code < 1 { return 0 }

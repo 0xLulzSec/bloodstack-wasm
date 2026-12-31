@@ -1,8 +1,11 @@
 namespace bloodstack_wasm
 
 // Example host: grant a guest read access to one data directory, one
-// API host on port 443, and APP_-prefixed environment variables, then
-// run a short script of attempted operations through the sandbox.
+// API host on port 443, APP_-prefixed environment variables, and
+// stdout, then run attempted operations through the reference shim.
+// Filesystem calls present the symlink-resolved target and connect
+// calls present every resolved address, exactly as a real host
+// runtime would; only Decision.canonical would be serviced.
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let policy = Policy.new()
@@ -11,27 +14,37 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let _ = policy.deny(Action.FsRead, "/data/secrets")
     let _ = policy.allow_net_connect("*.example.com:443")
     let _ = policy.allow_env("APP_*")
+    let _ = policy.allow_stdio("stdout")
 
-    let sandbox = Sandbox.new(policy, Limits.default(), 1000)
-    let attempts: Vec<(Action, str, u64)> = [
-        (Action.FsRead, "/data/report.csv", 2048),
-        (Action.FsRead, "/data/secrets/key.pem", 512),
-        (Action.FsRead, "/etc/passwd", 512),
-        (Action.FsWrite, "/data/report.csv", 128),
-        (Action.FsRead, "/data/../etc/passwd", 512),
-        (Action.NetConnect, "api.example.com:443", 4096),
-        (Action.NetConnect, "api.example.com:22", 4096),
-        (Action.NetConnect, "169.254.169.254:80", 4096),
-        (Action.EnvRead, "APP_REGION", 0),
-        (Action.EnvRead, "AWS_SECRET_ACCESS_KEY", 0),
-    ]
+    let shim = HostShim.new(Sandbox.new(policy, Limits.default(), 1000), 1000000, 67108864)
     let at: u64 = 1000
+    let attempts: Vec<(str, Decision)> = []
+    at = at + 10
+    attempts.push(("/data/report.csv", shim.service_fs(Action.FsRead, "/data/report.csv", "/data/report.csv", 2048, at)))
+    at = at + 10
+    attempts.push(("/data/link -> /etc/passwd", shim.service_fs(Action.FsRead, "/data/link", "/etc/passwd", 512, at)))
+    at = at + 10
+    attempts.push(("/data/secrets/key.pem", shim.service_fs(Action.FsRead, "/data/secrets/key.pem", "/data/secrets/key.pem", 512, at)))
+    at = at + 10
+    attempts.push(("api.example.com:443 -> 93.184.216.34", shim.service_connect("api.example.com:443", ["93.184.216.34"], 4096, at)))
+    at = at + 10
+    attempts.push(("api.example.com:443 -> 10.0.0.5 (rebinding)", shim.service_connect("api.example.com:443", ["10.0.0.5"], 4096, at)))
+    at = at + 10
+    attempts.push(("169.254.169.254:80", shim.service_connect("169.254.169.254:80", ["169.254.169.254"], 4096, at)))
+    at = at + 10
+    attempts.push(("APP_REGION", shim.service_env("APP_REGION", at)))
+    at = at + 10
+    attempts.push(("AWS_SECRET_ACCESS_KEY", shim.service_env("AWS_SECRET_ACCESS_KEY", at)))
+    at = at + 10
+    attempts.push(("stdout chunk", shim.service_stdio("stdout", 128, at)))
+    at = at + 10
+    attempts.push(("stderr chunk", shim.service_stdio("stderr", 128, at)))
+
     for attempt in attempts {
-        at = at + 10
-        let decision = sandbox.check(attempt.0, attempt.1, attempt.2, at)
+        let decision = attempt.1
         let verdict = if decision.allowed { "allow" } else { "deny " }
-        std.sys.Stdio.write_out("${verdict} ${attempt.0.name()} ${attempt.1} (${decision.reason})\n")?
+        std.sys.Stdio.write_out("${verdict} ${attempt.0} (${decision.reason}) service=${decision.canonical}\n")?
     }
-    std.sys.Stdio.write_out("allowed=${sandbox.allowed_count()} denied=${sandbox.denied_count()} bytes_used=${sandbox.bytes_used} ops_remaining=${sandbox.ops_remaining()} bytes_remaining=${sandbox.bytes_remaining()}\n")?
-    std.sys.Stdio.write_out("audit:\n${sandbox.render_audit()}")?
+    std.sys.Stdio.write_out("allowed=${shim.allowed_count()} denied=${shim.denied_count()} bytes_used=${shim.bytes_used()} audit_valid=${shim.verify_audit()}\n")?
+    std.sys.Stdio.write_out("audit:\n${shim.render_audit()}")?
 }

@@ -145,13 +145,13 @@ test "malformed patterns are refused at policy build time" {
     assert !policy.allow_fs_read("/data/../etc")
     assert !policy.allow_env("9BAD")
     assert !policy.allow_net_connect("example.com:99999")
-    assert policy.rules.len() == 0
+    assert policy.rule_count() == 0
     assert policy.allow_fs_read("/data")
-    assert policy.rules.len() == 1
+    assert policy.rule_count() == 1
 }
 
 test "op budget counts only allowed operations" {
-    let limits = Limits { max_ops: 2, ..Limits.unlimited() }
+    let limits = Limits.unlimited().with_max_ops(2)
     let sandbox = Sandbox.new(demo_policy(), limits, 0)
     assert !sandbox.check(Action.FsRead, "/etc/passwd", 1, 0).allowed
     assert sandbox.check(Action.FsRead, "/data/a", 1, 1).allowed
@@ -159,12 +159,12 @@ test "op budget counts only allowed operations" {
     let third = sandbox.check(Action.FsRead, "/data/c", 1, 3)
     assert !third.allowed
     assert third.reason == "op_budget_exceeded"
-    assert sandbox.ops_used == 2
+    assert sandbox.ops_used() == 2
     assert sandbox.ops_remaining() == 0
 }
 
 test "byte budgets per op and in total" {
-    let limits = Limits { max_bytes_total: 100, max_bytes_per_op: 60, ..Limits.unlimited() }
+    let limits = Limits.unlimited().with_max_bytes_total(100).with_max_bytes_per_op(60)
     let sandbox = Sandbox.new(demo_policy(), limits, 0)
     let big = sandbox.check(Action.FsRead, "/data/a", 61, 0)
     assert !big.allowed
@@ -174,12 +174,12 @@ test "byte budgets per op and in total" {
     assert !over.allowed
     assert over.reason == "byte_budget_exceeded"
     assert sandbox.check(Action.FsRead, "/data/b", 40, 3).allowed
-    assert sandbox.bytes_used == 100
+    assert sandbox.bytes_used() == 100
     assert sandbox.bytes_remaining() == 0
 }
 
 test "deadline and clock regression" {
-    let limits = Limits { deadline_ms: 100, ..Limits.unlimited() }
+    let limits = Limits.unlimited().with_deadline_ms(100)
     let sandbox = Sandbox.new(demo_policy(), limits, 1000)
     assert sandbox.check(Action.FsRead, "/data/a", 1, 1100).allowed
     let late = sandbox.check(Action.FsRead, "/data/b", 1, 1101)
@@ -198,37 +198,37 @@ test "audit log records every check in order" {
     let _ = sandbox.check(Action.FsRead, "/data/a", 10, 1001)
     let _ = sandbox.check(Action.FsRead, "/etc/passwd", 10, 1002)
     let _ = sandbox.check(Action.EnvRead, "APP_X", 0, 1003)
-    assert sandbox.audit.len() == 3
+    assert sandbox.audit_len() == 3
     assert sandbox.allowed_count() == 2
     assert sandbox.denied_count() == 1
-    assert sandbox.audit[0].seq == 1
-    assert sandbox.audit[2].seq == 3
-    assert sandbox.audit[1].reason == "default_deny"
+    assert sandbox.audit_entries()[0].seq() == 1
+    assert sandbox.audit_entries()[2].seq() == 3
+    assert sandbox.audit_entries()[1].reason() == "default_deny"
     let rendered = sandbox.render_audit()
-    assert rendered.contains("1|1001|fs.read|allow|allowed_by_rule|10|/data/a\n")
-    assert rendered.contains("2|1002|fs.read|deny|default_deny|10|/etc/passwd\n")
-    assert rendered.contains("3|1003|env.read|allow|allowed_by_rule|0|APP_X\n")
+    assert rendered.contains("1|1001|fs.read|allow|allowed_by_rule|10|/data/a|/data/a|")
+    assert rendered.contains("2|1002|fs.read|deny|default_deny|10|/etc/passwd||")
+    assert rendered.contains("3|1003|env.read|allow|allowed_by_rule|0|APP_X|APP_X|")
 }
 
 test "audit rendering escapes separators and line breaks" {
     let sandbox = demo_sandbox()
     let _ = sandbox.check(Action.FsRead, "/data/a|b\nc", 1, 1001)
     let rendered = sandbox.render_audit()
-    assert rendered.contains("/data/a%7Cb%0Ac\n")
+    assert rendered.contains("/data/a%7Cb%0Ac|")
     assert rendered.split("\n").len() == 2
 }
 
 test "full audit log denies instead of dropping records" {
-    let limits = Limits { max_audit_entries: 2, ..Limits.unlimited() }
+    let limits = Limits.unlimited().with_max_audit_entries(2)
     let sandbox = Sandbox.new(demo_policy(), limits, 0)
     assert sandbox.check(Action.FsRead, "/data/a", 1, 0).allowed
     assert sandbox.check(Action.FsRead, "/data/b", 1, 1).allowed
     let third = sandbox.check(Action.FsRead, "/data/c", 1, 2)
     assert !third.allowed
     assert third.reason == "audit_full"
-    assert sandbox.audit.len() == 2
-    assert sandbox.audit_dropped == 1
-    assert sandbox.ops_used == 2
+    assert sandbox.audit_len() == 2
+    assert sandbox.audit_dropped() == 1
+    assert sandbox.ops_used() == 2
 }
 
 test "unlimited limits never trip on volume" {
@@ -239,7 +239,7 @@ test "unlimited limits never trip on volume" {
         assert sandbox.check(Action.FsRead, "/data/a", 1000000, i).allowed
         i = i + 1
     }
-    assert sandbox.ops_used == 500
+    assert sandbox.ops_used() == 500
     assert sandbox.bytes_remaining() == 18446744073709551615
 }
 
@@ -248,7 +248,10 @@ test "action codes round-trip and guest ABI agrees" {
     assert Action.EnvRead.code() == 6
     assert action_from_code(4) is .Some(Action.NetConnect)
     assert action_from_code(0) is .None
-    assert action_from_code(7) is .None
+    assert action_from_code(7) is .Some(Action.StdioWrite)
+    assert action_from_code(8) is .Some(Action.AuditEvent)
+    assert action_from_code(9) is .None
+    assert sandbox_abi_version() == 3
     assert Action.NetListen.name() == "net.listen"
 }
 
@@ -492,10 +495,10 @@ test "metadata allow patterns refused at policy build time" {
     assert !policy.allow_net_connect("10.0.0.0/33")
     assert !policy.allow_net_connect("fd00::/129")
     assert !policy.allow_net_connect("*.com")
-    assert policy.rules.len() == 0
+    assert policy.rule_count() == 0
     assert policy.deny(Action.NetConnect, "169.254.169.254")
     assert policy.allow_net_connect("127.0.0.1:8080")
-    assert policy.rules.len() == 2
+    assert policy.rule_count() == 2
 }
 
 test "listen on loopback follows ordinary rules, metadata still refused" {
@@ -582,4 +585,1504 @@ test "explicit link-local range still cannot reach metadata" {
     assert sandbox.check(Action.NetConnect, "169.254.1.1:443", 1, 0).allowed
     assert sandbox.check(Action.NetConnect, "169.254.169.254:80", 1, 1).reason == "metadata_endpoint"
     assert sandbox.check(Action.NetConnect, "2852039166:80", 1, 2).reason == "metadata_endpoint"
+}
+
+// ---------- WASM-03: opaque state, frozen policy, hash-chained audit ----------
+
+test "policy frozen at sandbox creation, snapshots cannot widen it" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    // Widening the original policy after the fact changes nothing.
+    assert policy.allow(Action.FsRead, "*")
+    assert !sandbox.check(Action.FsRead, "/etc/passwd", 1, 0).allowed
+    // Widening a snapshot changes nothing either.
+    let snapshot = sandbox.policy()
+    assert snapshot.allow(Action.FsRead, "*")
+    assert snapshot.rule_count() == 2
+    assert sandbox.policy().rule_count() == 1
+    assert !sandbox.check(Action.FsRead, "/etc/passwd", 1, 1).allowed
+    assert sandbox.check(Action.FsRead, "/data/ok.txt", 1, 2).allowed
+    // Rule snapshots are read-only views with validated patterns.
+    let rule = sandbox.policy().rule(0)
+    assert rule is .Some(_)
+    assert sandbox.policy().rule(99) is .None
+    let rules = sandbox.policy().rules()
+    assert rules.len() == 1
+    assert rules[0].pattern() == "/data"
+    assert rules[0].canonical() == "/data"
+    assert rules[0].action() == Action.FsRead
+    assert rules[0].effect() == Effect.Allow
+}
+
+test "limits and budgets cannot be raised or reset from outside" {
+    let limits = Limits.unlimited().with_max_ops(1).with_max_bytes_total(10)
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    // A modified copy of the limits is just a copy.
+    let raised = sandbox.limits().with_max_ops(1000000).with_max_bytes_total(1000000)
+    assert raised.max_ops() == 1000000
+    assert sandbox.limits().max_ops() == 1
+    assert sandbox.limits().max_bytes_total() == 10
+    assert sandbox.check(Action.FsRead, "/data/a", 10, 0).allowed
+    assert sandbox.ops_used() == 1
+    assert sandbox.bytes_used() == 10
+    let second = sandbox.check(Action.FsRead, "/data/b", 1, 1)
+    assert !second.allowed
+    assert second.reason == "op_budget_exceeded"
+    assert sandbox.ops_used() == 1
+    assert sandbox.bytes_used() == 10
+}
+
+test "audit log is append-only and hash-chained" {
+    let sandbox = demo_sandbox()
+    let _ = sandbox.check(Action.FsRead, "/data/a", 10, 1001)
+    let _ = sandbox.check(Action.FsRead, "/etc/passwd", 10, 1002)
+    let _ = sandbox.check(Action.EnvRead, "APP_X", 0, 1003)
+    assert sandbox.verify_audit()
+    let entries = sandbox.audit_entries()
+    assert entries.len() == 3
+    assert entries[0].hash().len() == 64
+    assert entries[2].hash() == sandbox.audit_head()
+    assert audit_chain_valid(entries)
+    // Mutating a snapshot does not touch the live log.
+    let forged: Vec<AuditEntry> = [entries[0].clone(), entries[0].clone()]
+    assert !audit_chain_valid(forged)
+    let reordered: Vec<AuditEntry> = [entries[1].clone(), entries[0].clone(), entries[2].clone()]
+    assert !audit_chain_valid(reordered)
+    let truncated_middle: Vec<AuditEntry> = [entries[0].clone(), entries[2].clone()]
+    assert !audit_chain_valid(truncated_middle)
+    assert sandbox.audit_len() == 3
+    assert sandbox.verify_audit()
+}
+
+test "discarded sandbox denies everything and still audits" {
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 1001).allowed
+    sandbox.discard()
+    assert sandbox.is_discarded()
+    let after = sandbox.check(Action.FsRead, "/data/a", 1, 1002)
+    assert !after.allowed
+    assert after.reason == "instance_discarded"
+    assert after.canonical.is_empty()
+    assert sandbox.ops_used() == 1
+    // The discard itself is a chained audit event between the two
+    // checks, and host events are not counted as denials.
+    assert sandbox.audit_len() == 3
+    assert sandbox.audit_entries()[1].action() == Action.AuditEvent
+    assert sandbox.audit_entries()[1].reason() == "instance_discarded"
+    assert sandbox.denied_count() == 1
+    assert sandbox.verify_audit()
+}
+
+// ---------- WASM-04: resource caps, probing budget, checked arithmetic ----------
+
+fn long_string(n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push("a")
+        i = i + 1
+    }
+    out
+}
+
+test "oversized resource denied before matching, audit stores summary" {
+    let policy = Policy.new()
+    assert policy.allow(Action.FsRead, "*")
+    let sandbox = Sandbox.new(policy, Limits.unlimited(), 0)
+    let huge = "/data/${long_string(5000)}"
+    let decision = sandbox.check(Action.FsRead, huge, 1, 0)
+    assert !decision.allowed
+    assert decision.reason == "resource_too_large"
+    assert sandbox.ops_used() == 0
+    let entries = sandbox.audit_entries()
+    assert entries[0].resource().contains("oversized resource")
+    assert entries[0].resource().len() < 64
+    assert !sandbox.render_audit().contains(long_string(100))
+    // At the ceiling exactly is still judged by the rules.
+    let at_cap = "/${long_string(max_resource_bytes() - 1)}"
+    assert sandbox.check(Action.FsRead, at_cap, 1, 1).allowed
+}
+
+test "oversized pattern and rule-count ceiling refused at build time" {
+    let policy = Policy.new()
+    assert !policy.allow_fs_read("/${long_string(5000)}")
+    assert policy.rule_count() == 0
+    let i: u64 = 0
+    loop {
+        if i >= max_rules() { break }
+        assert policy.allow_env("APP_*")
+        i = i + 1
+    }
+    assert policy.rule_count() == max_rules()
+    assert !policy.allow_env("APP_*")
+    assert policy.rule_count() == max_rules()
+}
+
+test "denial budget bounds policy probing" {
+    let limits = Limits.unlimited().with_max_denials(3)
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    assert sandbox.check(Action.FsRead, "/etc/passwd", 1, 0).reason == "default_deny"
+    assert sandbox.check(Action.FsRead, "/etc/shadow", 1, 1).reason == "default_deny"
+    assert sandbox.check(Action.FsRead, "/data/secrets/key", 1, 2).reason == "denied_by_rule"
+    assert sandbox.denials_used() == 3
+    assert sandbox.denials_remaining() == 0
+    // Even a would-be-allowed operation now denies: the session is
+    // spent, and further probes learn nothing about the policy.
+    let spent = sandbox.check(Action.FsRead, "/data/ok.txt", 1, 3)
+    assert !spent.allowed
+    assert spent.reason == "denial_budget_exceeded"
+    assert sandbox.check(Action.FsRead, "/etc/passwd", 1, 4).reason == "denial_budget_exceeded"
+    assert sandbox.denials_used() == 3
+    assert sandbox.ops_used() == 0
+}
+
+test "byte arithmetic is checked and saturates instead of wrapping" {
+    let limits = Limits.unlimited().with_max_bytes_total(100)
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    assert sandbox.check(Action.FsRead, "/data/a", 100, 0).allowed
+    let overflow = sandbox.check(Action.FsRead, "/data/b", 18446744073709551615 - 50, 1)
+    assert !overflow.allowed
+    assert overflow.reason == "byte_budget_exceeded"
+    assert sandbox.bytes_used() == 100
+
+    let fresh = Sandbox.new(demo_policy(), limits, 0)
+    assert fresh.check(Action.FsRead, "/data/a", 18446744073709551615, 0).reason == "byte_budget_exceeded"
+    assert fresh.bytes_used() == 0
+
+    // Unlimited budgets saturate at u64::MAX, never wrap to small.
+    let open = Sandbox.new(demo_policy(), Limits.unlimited(), 0)
+    assert open.check(Action.FsRead, "/data/a", 18446744073709551615, 0).allowed
+    assert open.bytes_used() == 18446744073709551615
+    assert open.check(Action.FsRead, "/data/b", 1, 1).allowed
+    assert open.bytes_used() == 18446744073709551615
+}
+
+test "audit byte ceiling denies and leaves a tombstone" {
+    let limits = Limits.unlimited().with_max_audit_bytes(400)
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 0).allowed
+    assert sandbox.audit_bytes_used() > 0
+    assert sandbox.audit_bytes_used() <= 400
+    let full = sandbox.check(Action.FsRead, "/data/b", 1, 1)
+    assert !full.allowed
+    assert full.reason == "audit_full"
+    assert sandbox.audit_len() == 1
+    assert sandbox.audit_dropped() == 1
+    assert sandbox.ops_used() == 1
+    assert sandbox.render_audit().contains("0|0|audit|deny|audit_full_tombstone|1|||")
+    assert sandbox.verify_audit()
+}
+
+// ---------- WASM-05: reference shim, symlink + DNS rebinding proof ----------
+
+test "shim symlink escape denied, resolved target is serviced" {
+    let shim = HostShim.new(demo_sandbox(), 0, 0)
+    let escape = shim.service_fs(Action.FsRead, "/data/link", "/etc/passwd", 1, 1001)
+    assert !escape.allowed
+    assert escape.reason == "default_deny"
+    assert escape.canonical.is_empty()
+    let inside = shim.service_fs(Action.FsRead, "/data/link", "/data//real.txt", 1, 1002)
+    assert inside.allowed
+    assert inside.canonical == "/data/real.txt"
+    // A benign target does not launder a denied requested path.
+    let launder = shim.service_fs(Action.FsRead, "/etc/link", "/data/real.txt", 1, 1003)
+    assert !launder.allowed
+    // A deny rule on the resolved target wins.
+    let secret = shim.service_fs(Action.FsRead, "/data/link", "/data/secrets/key.pem", 1, 1004)
+    assert secret.reason == "denied_by_rule"
+    assert shim.verify_audit()
+}
+
+test "shim dns rebinding denied, pinned address is serviced" {
+    let shim = HostShim.new(demo_sandbox(), 0, 0)
+    let ok = shim.service_connect("api.example.com:443", ["93.184.216.34"], 1, 1001)
+    assert ok.allowed
+    assert ok.canonical == "93.184.216.34:443"
+    let rebind = shim.service_connect("api.example.com:443", ["10.0.0.5"], 1, 1002)
+    assert !rebind.allowed
+    assert rebind.reason == "dns_rebinding"
+    assert rebind.canonical.is_empty()
+    // One private answer among public ones still denies.
+    assert shim.service_connect("api.example.com:443", ["8.8.8.8", "127.0.0.1"], 1, 1003).reason == "dns_rebinding"
+    assert shim.service_connect("api.example.com:443", ["169.254.169.254"], 1, 1004).reason == "metadata_endpoint"
+    assert shim.service_connect("api.example.com:443", ["[fd00:ec2::254]"], 1, 1005).reason == "metadata_endpoint"
+    let none: Vec<str> = []
+    assert shim.service_connect("api.example.com:443", none, 1, 1006).reason == "dns_no_addresses"
+    assert shim.service_connect("api.example.com:443", ["other.example.com"], 1, 1007).reason == "bad_resolved_address"
+    assert shim.service_connect("api.example.com:443", ["8.8.8.8:53"], 1, 1008).reason == "bad_resolved_address"
+    assert shim.verify_audit()
+}
+
+test "resolved connect explicit grants and address deny rules" {
+    // A deliberately granted private name may resolve privately.
+    let policy = Policy.new()
+    assert policy.allow_net_connect("db.internal:5432")
+    let shim = HostShim.new(Sandbox.new(policy, Limits.default(), 0), 0, 0)
+    let db = shim.service_connect("db.internal:5432", ["10.0.0.5"], 1, 0)
+    assert db.allowed
+    assert db.canonical == "10.0.0.5:5432"
+    // But a metadata answer is refused even for that name.
+    assert shim.service_connect("db.internal:5432", ["169.254.169.254"], 1, 1).reason == "metadata_endpoint"
+
+    // An exact public-name grant alone does not bless a private
+    // answer; an explicit address range does.
+    let exact = Policy.new()
+    assert exact.allow_net_connect("api.example.com:443")
+    let exact_shim = HostShim.new(Sandbox.new(exact, Limits.default(), 0), 0, 0)
+    assert exact_shim.service_connect("api.example.com:443", ["10.0.0.5"], 1, 0).reason == "dns_rebinding"
+
+    let ranged = Policy.new()
+    assert ranged.allow_net_connect("*.example.com:443")
+    assert ranged.allow_net_connect("10.0.0.0/8")
+    assert ranged.deny(Action.NetConnect, "8.8.0.0/16")
+    let ranged_shim = HostShim.new(Sandbox.new(ranged, Limits.default(), 0), 0, 0)
+    assert ranged_shim.service_connect("api.example.com:443", ["10.1.2.3"], 1, 0).allowed
+    // A deny range covering the resolved public address wins.
+    assert ranged_shim.service_connect("api.example.com:443", ["8.8.8.8"], 1, 1).reason == "denied_by_rule"
+
+    // An IP-literal destination must resolve to itself.
+    let literal = Policy.new()
+    assert literal.allow(Action.NetConnect, "*")
+    let literal_shim = HostShim.new(Sandbox.new(literal, Limits.default(), 0), 0, 0)
+    assert literal_shim.service_connect("8.8.8.8:53", ["8.8.8.8"], 1, 0).allowed
+    assert literal_shim.service_connect("8.8.8.8:53", ["1.1.1.1"], 1, 1).reason == "dns_rebinding"
+
+    // Address-list flooding is capped.
+    let many: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        if i >= max_resolved_addresses() + 1 { break }
+        many.push("8.8.8.8")
+        i = i + 1
+    }
+    assert literal_shim.service_connect("api.example.com:443", many, 1, 2).reason == "dns_too_many_addresses"
+}
+
+test "shim charges streams per chunk and policies stdio" {
+    let policy = Policy.new()
+    assert policy.allow_stdio("stdout")
+    assert !policy.allow_stdio("std*")
+    assert !policy.allow_stdio("stdin")
+    let limits = Limits.unlimited().with_max_bytes_total(100)
+    let shim = HostShim.new(Sandbox.new(policy, limits, 0), 0, 0)
+    assert shim.service_stdio("stdout", 60, 0).allowed
+    let flood = shim.service_stdio("stdout", 60, 1)
+    assert !flood.allowed
+    assert flood.reason == "byte_budget_exceeded"
+    assert shim.service_stdio("stdout", 40, 2).allowed
+    assert shim.bytes_used() == 100
+    // stderr was not granted; stdin is not a stream at all.
+    let fresh_policy = Policy.new()
+    assert fresh_policy.allow_stdio("stdout")
+    let fresh = HostShim.new(Sandbox.new(fresh_policy, Limits.default(), 0), 0, 0)
+    assert fresh.service_stdio("stderr", 1, 0).reason == "default_deny"
+    assert fresh.service_stdio("stdin", 1, 1).reason == "bad_stdio_stream"
+    assert fresh.service_env("HOME", 2).reason == "default_deny"
+}
+
+test "shim fuel memory and trap discard the instance" {
+    let shim = HostShim.new(demo_sandbox(), 10, 1024)
+    assert shim.charge_fuel(6)
+    assert shim.fuel_left() == 4
+    // A guest spinning without host calls still burns fuel, and
+    // exhaustion discards the instance for good.
+    assert !shim.charge_fuel(6)
+    assert shim.is_discarded()
+    assert shim.service_fs(Action.FsRead, "/data/a", "/data/a", 1, 1001).reason == "instance_discarded"
+    assert !shim.charge_fuel(1)
+
+    let mem = HostShim.new(demo_sandbox(), 0, 1024)
+    assert mem.check_memory(1024)
+    assert !mem.check_memory(1025)
+    assert mem.is_discarded()
+    assert mem.service_env("APP_X", 1001).reason == "instance_discarded"
+
+    let trapped = HostShim.new(demo_sandbox(), 0, 0)
+    assert trapped.service_env("APP_X", 1001).allowed
+    trapped.trap()
+    assert trapped.service_env("APP_X", 1002).reason == "instance_discarded"
+    assert trapped.verify_audit()
+    assert trapped.render_audit().contains("instance_discarded")
+}
+
+// ---------- WASM-06: audit escape, tombstone, clock, listen hygiene ----------
+
+test "audit rendering escapes every control byte" {
+    let sandbox = demo_sandbox()
+    let _ = sandbox.check(Action.FsRead, "/data/a\u{1b}[31m\tb\u{7}c\u{7f}d%e|f", 1, 1001)
+    let rendered = sandbox.render_audit()
+    assert rendered.contains("%1B")
+    assert rendered.contains("%09")
+    assert rendered.contains("%07")
+    assert rendered.contains("%7F")
+    assert rendered.contains("%25")
+    assert rendered.contains("%7C")
+    assert !rendered.contains("\u{1b}")
+    assert !rendered.contains("\t")
+    assert rendered.split("\n").len() == 2
+}
+
+test "audit full tombstone explains the sequence gap" {
+    let limits = Limits.unlimited().with_max_audit_entries(2)
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 0).allowed
+    assert sandbox.check(Action.FsRead, "/data/b", 1, 1).allowed
+    assert sandbox.check(Action.FsRead, "/data/c", 1, 2).reason == "audit_full"
+    assert sandbox.check(Action.FsRead, "/data/d", 1, 3).reason == "audit_full"
+    assert sandbox.audit_dropped() == 2
+    assert sandbox.render_audit().contains("0|0|audit|deny|audit_full_tombstone|2|||")
+    assert sandbox.verify_audit()
+}
+
+test "clock outlier does not poison session and host can recover" {
+    let limits = Limits.unlimited().with_deadline_ms(100)
+    let sandbox = Sandbox.new(demo_policy(), limits, 1000)
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 5000).reason == "deadline_exceeded"
+    // The future outlier did not move the session clock.
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 1050).allowed
+
+    let fresh = Sandbox.new(demo_policy(), Limits.unlimited(), 1000)
+    assert fresh.check(Action.FsRead, "/data/a", 1, 1005).allowed
+    assert fresh.check(Action.FsRead, "/data/b", 1, 1004).reason == "clock_regression"
+    fresh.recover_clock(1004)
+    assert fresh.clock_resets() == 1
+    assert fresh.check(Action.FsRead, "/data/b", 1, 1004).allowed
+    assert fresh.render_audit().contains("clock_recovered")
+}
+
+test "listen wildcard and privileged ports need explicit grants" {
+    let policy = Policy.new()
+    assert policy.allow(Action.NetListen, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetListen, "0.0.0.0:8080", 0, 0).reason == "wildcard_listen"
+    assert sandbox.check(Action.NetListen, "[::]:8080", 0, 1).reason == "wildcard_listen"
+    assert sandbox.check(Action.NetListen, "0:8080", 0, 2).reason == "wildcard_listen"
+    assert sandbox.check(Action.NetListen, "127.0.0.1:80", 0, 3).reason == "privileged_port"
+    assert sandbox.check(Action.NetListen, "127.0.0.1:443", 0, 4).reason == "privileged_port"
+    assert sandbox.check(Action.NetListen, "127.0.0.1:8080", 0, 5).allowed
+    assert sandbox.check(Action.NetListen, "127.0.0.1:1024", 0, 6).allowed
+
+    // Explicit exact grants bless exactly what they name.
+    let granted = Policy.new()
+    assert granted.allow_net_listen("0.0.0.0:8080")
+    assert granted.allow_net_listen("127.0.0.1:80")
+    let granted_sandbox = Sandbox.new(granted, Limits.default(), 0)
+    assert granted_sandbox.check(Action.NetListen, "0.0.0.0:8080", 0, 0).allowed
+    assert granted_sandbox.check(Action.NetListen, "0.0.0.0:9090", 0, 1).reason == "wildcard_listen"
+    assert granted_sandbox.check(Action.NetListen, "127.0.0.1:80", 0, 2).allowed
+    assert granted_sandbox.check(Action.NetListen, "127.0.0.1:81", 0, 3).reason == "privileged_port"
+
+    // An exact host grant without a port pin does not bless a
+    // privileged port, and a deny rule beats an explicit grant.
+    let unpinned = Policy.new()
+    assert unpinned.allow_net_listen("127.0.0.1")
+    let unpinned_sandbox = Sandbox.new(unpinned, Limits.default(), 0)
+    assert unpinned_sandbox.check(Action.NetListen, "127.0.0.1:80", 0, 0).reason == "privileged_port"
+    assert unpinned_sandbox.check(Action.NetListen, "127.0.0.1:8080", 0, 1).allowed
+
+    let denied = Policy.new()
+    assert denied.allow_net_listen("0.0.0.0:8080")
+    assert denied.deny(Action.NetListen, "0.0.0.0:8080")
+    let denied_sandbox = Sandbox.new(denied, Limits.default(), 0)
+    assert denied_sandbox.check(Action.NetListen, "0.0.0.0:8080", 0, 0).reason == "denied_by_rule"
+}
+
+test "decision canonical only on allow" {
+    let sandbox = demo_sandbox()
+    let ok = sandbox.check(Action.FsRead, "/data//ok.txt", 1, 1001)
+    assert ok.allowed
+    assert ok.canonical == "/data/ok.txt"
+    let denied = sandbox.check(Action.FsRead, "/data/secrets/key.pem", 1, 1002)
+    assert !denied.allowed
+    assert denied.canonical.is_empty()
+    let net = sandbox.check(Action.NetConnect, "API.EXAMPLE.COM.:443", 1, 1003)
+    assert net.allowed
+    assert net.canonical == "api.example.com:443"
+}
+
+// ---------- WASM-07: differential review (policy/shim bypass) ----------
+
+test "differential fullwidth and unicode fold cannot slip past a deny" {
+    let sandbox = demo_sandbox()
+    let denied: Vec<str> = [
+        "/data/ＳＥＣＲＥＴＳ/key.pem",
+        "/data/ｓｅｃｒｅｔｓ/key.pem",
+        "/data/\u{17f}ecrets/key.pem",
+        "/data/sec\u{200b}rets/key.pem",
+        "/data/secrets\t/key.pem",
+        "/data/secrets\u{3000}/key.pem",
+        "/data/ secrets/key.pem",
+    ]
+    assert_all_reason(mut sandbox, Action.FsRead, denied, "denied_by_rule", 1001)
+
+    // Fullwidth digits fold to digits, not letters.
+    let digits = Policy.new()
+    assert digits.allow_fs_read("/data")
+    assert digits.deny(Action.FsRead, "/data/file0")
+    let digit_sandbox = Sandbox.new(digits, Limits.default(), 0)
+    assert digit_sandbox.check(Action.FsRead, "/data/file０", 1, 0).reason == "denied_by_rule"
+
+    // Kelvin sign, Greek, and Cyrillic case variants fold too.
+    let kelvin = Policy.new()
+    assert kelvin.allow_fs_read("/data")
+    assert kelvin.deny(Action.FsRead, "/data/key")
+    assert kelvin.deny(Action.FsRead, "/data/αβγ")
+    assert kelvin.deny(Action.FsRead, "/data/абв")
+    let kelvin_sandbox = Sandbox.new(kelvin, Limits.default(), 0)
+    assert kelvin_sandbox.check(Action.FsRead, "/data/\u{212a}ey", 1, 0).reason == "denied_by_rule"
+    assert kelvin_sandbox.check(Action.FsRead, "/data/ΑΒΓ", 1, 1).reason == "denied_by_rule"
+    assert kelvin_sandbox.check(Action.FsRead, "/data/АБВ", 1, 2).reason == "denied_by_rule"
+    assert kelvin_sandbox.check(Action.FsRead, "/data/ok.txt", 1, 3).allowed
+
+    // Small-form and halfwidth separator/dot look-alikes refuse.
+    let fresh = demo_sandbox()
+    assert fresh.check(Action.FsRead, "/data/｡｡/etc/passwd", 1, 1001).reason == "unicode_separator"
+    assert fresh.check(Action.FsRead, "/data\u{fe68}secrets/key.pem", 1, 1002).reason == "unicode_separator"
+}
+
+test "differential embedded ipv4 and special-use names stay non-public" {
+    let sandbox = wildcard_connect_sandbox()
+    let metadata: Vec<str> = [
+        "[::ffff:0:a9fe:a9fe]:80",
+        "[2606:4700:4700::5efe:a9fe:a9fe]:80",
+        "x.metadata.google:80",
+    ]
+    assert_all_reason(mut sandbox, Action.NetConnect, metadata, "metadata_endpoint", 0)
+    let private_names: Vec<str> = [
+        "[::ffff:0:0a00:0001]:80",
+        "[2606:4700:4700::5efe:0a00:0001]:80",
+        "[3fff::1]:80",
+        "[5f00::1]:80",
+        "foo.onion:80",
+        "foo.test:80",
+        "foo.invalid:80",
+        "foo.example:80",
+        "foo.alt:80",
+        "foo.corp:80",
+        "foo.lan:80",
+        "foo.home:80",
+        "foo.private:80",
+        "foo.localdomain:80",
+        "1.0.0.127.in-addr.arpa:80",
+    ]
+    assert_all_reason(mut sandbox, Action.NetConnect, private_names, "private_address", 100)
+
+    // Teredo encoding of a metadata client is metadata even under
+    // an explicit Teredo range grant.
+    let teredo = Policy.new()
+    assert teredo.allow_net_connect("2001::/32")
+    let teredo_sandbox = Sandbox.new(teredo, Limits.default(), 0)
+    assert teredo_sandbox.check(Action.NetConnect, "[2001:0:4136:e378:8000:63bf:5601:5601]:80", 1, 0).reason == "metadata_endpoint"
+}
+
+test "differential dead deny patterns are refused or normalized" {
+    let policy = Policy.new()
+    assert !policy.deny(Action.NetConnect, "**.example.com")
+    assert !policy.deny(Action.NetConnect, "*.exam_ple.com")
+    assert !policy.deny(Action.NetConnect, "*.exam ple.com")
+    assert !policy.deny(Action.NetConnect, "*.*.example.com")
+    assert policy.rule_count() == 0
+
+    // A trailing-dot suffix deny is the same rule, not a dead one.
+    assert policy.allow(Action.NetConnect, "*")
+    assert policy.deny(Action.NetConnect, "*.example.com.")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "api.example.com:80", 1, 0).reason == "denied_by_rule"
+    assert sandbox.check(Action.NetConnect, "api.other.com:80", 1, 1).allowed
+
+    // Embedded-IPv4 CIDR deny rules match the normalized resource.
+    let ranged = Policy.new()
+    assert ranged.allow_net_connect("10.0.0.0/8")
+    assert ranged.deny(Action.NetConnect, "::ffff:10.0.0.0/104")
+    let ranged_sandbox = Sandbox.new(ranged, Limits.default(), 0)
+    assert ranged_sandbox.check(Action.NetConnect, "10.0.0.1:80", 1, 0).reason == "denied_by_rule"
+
+    let siit = Policy.new()
+    assert siit.allow_net_connect("10.0.0.0/8")
+    assert siit.deny(Action.NetConnect, "::ffff:0:10.0.0.0/104")
+    let siit_sandbox = Sandbox.new(siit, Limits.default(), 0)
+    assert siit_sandbox.check(Action.NetConnect, "[::ffff:10.0.0.1]:80", 1, 0).reason == "denied_by_rule"
+}
+
+test "differential env deny folds case, allow stays exact" {
+    let policy = Policy.new()
+    assert policy.allow(Action.EnvRead, "*")
+    assert policy.deny(Action.EnvRead, "SECRET_KEY")
+    assert policy.deny(Action.EnvRead, "TOKEN_*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.EnvRead, "secret_key", 0, 0).reason == "denied_by_rule"
+    assert sandbox.check(Action.EnvRead, "token_value", 0, 1).reason == "denied_by_rule"
+    assert sandbox.check(Action.EnvRead, "APP_REGION", 0, 2).allowed
+
+    let exact = Policy.new()
+    assert exact.allow_env("HOME")
+    let exact_sandbox = Sandbox.new(exact, Limits.default(), 0)
+    assert !exact_sandbox.check(Action.EnvRead, "home", 0, 0).allowed
+}
+
+test "differential future outlier deny does not poison the clock" {
+    let limits = Limits.unlimited().with_deadline_ms(100)
+    let sandbox = Sandbox.new(demo_policy(), limits, 1000)
+    assert sandbox.check(Action.FsRead, "relative", 1, 5000).reason == "relative_path"
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 1050).allowed
+
+    let fresh = Sandbox.new(demo_policy(), limits, 1000)
+    assert fresh.check(Action.FsRead, long_string(5000), 1, 5000).reason == "resource_too_large"
+    assert fresh.check(Action.FsRead, "/data/a", 1, 1050).allowed
+}
+
+test "differential helpers refuse oversized input, audit is ascii-safe" {
+    assert canonical_fs_path(long_string(5000)) is .None
+    assert canonical_net_host(long_string(5000)) is .None
+    assert !net_host_is_public(long_string(5000))
+    assert canonical_net_host("[::ffff:0:8.8.8.8]:443") is .Some("8.8.8.8:443")
+    assert !net_host_is_public("[2606:4700:4700::5efe:0a00:0001]")
+
+    let sandbox = demo_sandbox()
+    let _ = sandbox.check(Action.FsRead, "/data/a\u{202e}b\u{200b}c", 1, 1001)
+    let rendered = sandbox.render_audit()
+    assert !rendered.contains("\u{202e}")
+    assert !rendered.contains("\u{200b}")
+    assert rendered.contains("%E2%80%AE")
+}
+
+test "differential audit records resolved target and discard" {
+    let shim = HostShim.new(demo_sandbox(), 0, 0)
+    assert !shim.service_fs(Action.FsRead, "/data/link", "/etc/passwd", 1, 1001).allowed
+    assert shim.render_audit().contains("10:/data/link -> 11:/etc/passwd")
+    assert !shim.service_connect("api.example.com:443", ["10.0.0.5"], 1, 1002).allowed
+    assert shim.render_audit().contains("19:api.example.com:443 -> 8:10.0.0.5")
+    shim.trap()
+    assert shim.render_audit().contains("instance_discarded_tombstone")
+    assert shim.verify_audit()
+}
+
+test "differential fuel exact exhaustion and cidr wildcard bind" {
+    let shim = HostShim.new(demo_sandbox(), 10, 0)
+    assert shim.charge_fuel(10)
+    assert shim.fuel_left() == 0
+    assert shim.is_discarded()
+    assert shim.service_env("APP_X", 1001).reason == "instance_discarded"
+
+    // 0.0.0.0/32 names the wildcard address explicitly; a
+    // privileged port still needs its own exact host:port grant.
+    let policy = Policy.new()
+    assert policy.allow_net_listen("0.0.0.0/32")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetListen, "0.0.0.0:8080", 0, 0).allowed
+    assert sandbox.check(Action.NetListen, "0.0.0.0:80", 0, 1).reason == "privileged_port"
+}
+
+test "differential second pass over the fixes" {
+    // Fullwidth ADS/params separators fold, then cut.
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.FsRead, "/data/secrets\u{ff1a}stream", 1, 1001).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/secrets\u{ff1b}params/key.pem", 1, 1002).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/sec\u{1}rets/key.pem", 1, 1003).reason == "denied_by_rule"
+
+    // Ligature spelling folds to the denied name.
+    let ligature = Policy.new()
+    assert ligature.allow_fs_read("/data")
+    assert ligature.deny(Action.FsRead, "/data/file")
+    let ligature_sandbox = Sandbox.new(ligature, Limits.default(), 0)
+    assert ligature_sandbox.check(Action.FsRead, "/data/\u{fb01}le", 1, 0).reason == "denied_by_rule"
+
+    // Embedded forms are judged the same as resolved answers.
+    let shim_policy = Policy.new()
+    assert shim_policy.allow_net_connect("*.example.com:443")
+    let shim = HostShim.new(Sandbox.new(shim_policy, Limits.default(), 0), 0, 0)
+    assert shim.service_connect("api.example.com:443", ["[::ffff:0:a9fe:a9fe]"], 1, 0).reason == "metadata_endpoint"
+    assert shim.service_connect("api.example.com:443", ["[2606:4700:4700::5efe:0a00:0001]"], 1, 1).reason == "dns_rebinding"
+
+    // A deliberate exact grant can still name a special-use host;
+    // a suffix grant cannot bless it.
+    let onion = Policy.new()
+    assert onion.allow_net_connect("foo.onion:80")
+    let onion_sandbox = Sandbox.new(onion, Limits.default(), 0)
+    assert onion_sandbox.check(Action.NetConnect, "foo.onion:80", 1, 0).allowed
+    let onion_suffix = Policy.new()
+    assert onion_suffix.allow_net_connect("*.foo.onion:80")
+    let onion_suffix_sandbox = Sandbox.new(onion_suffix, Limits.default(), 0)
+    assert onion_suffix_sandbox.check(Action.NetConnect, "x.foo.onion:80", 1, 0).reason == "private_address"
+
+    // Ordinary public IPv6 is untouched by the special ranges.
+    let wildcard = wildcard_connect_sandbox()
+    assert wildcard.check(Action.NetConnect, "[2001:4860:4860::8888]:53", 1, 0).allowed
+    assert wildcard.check(Action.NetConnect, "[2001:0:a9fe:a9fe:8000:63bf:5601:5601]:80", 1, 1).reason == "metadata_endpoint"
+
+    // ::/128 is an explicit wildcard-bind grant, family-exact.
+    let listen = Policy.new()
+    assert listen.allow_net_listen("::/128")
+    let listen_sandbox = Sandbox.new(listen, Limits.default(), 0)
+    assert listen_sandbox.check(Action.NetListen, "[::]:8080", 0, 0).allowed
+    assert !listen_sandbox.check(Action.NetListen, "0.0.0.0:8080", 0, 1).allowed
+}
+
+// ---------- differential review round 2 ----------
+
+test "differential r2 cherokee deseret osage fold cannot slip past a deny" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.deny(Action.FsRead, "/data/\u{13a0}\u{13a1}")
+    assert policy.deny(Action.FsRead, "/data/\u{10400}\u{10401}")
+    assert policy.deny(Action.FsRead, "/data/\u{104b0}\u{104b1}")
+    assert policy.deny(Action.FsRead, "/data/\u{2c80}\u{2c82}")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.FsRead, "/data/\u{ab70}\u{ab71}/x", 1, 0).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{10428}\u{10429}/x", 1, 1).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{104d8}\u{104d9}/x", 1, 2).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{2c81}\u{2c83}/x", 1, 3).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/ok.txt", 1, 4).allowed
+}
+
+test "differential r2 windows shortname reserved and ads refused" {
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.FsRead, "/data/SECRET~1/key.pem", 1, 1001).reason == "windows_shortname"
+    assert sandbox.check(Action.FsRead, "/data/secret~1.pem", 1, 1002).reason == "windows_shortname"
+    assert sandbox.check(Action.FsRead, "/data/con.txt", 1, 1003).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/NUL", 1, 1004).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/com1", 1, 1005).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/\u{ff43}\u{ff4f}\u{ff4e}", 1, 1006).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/con:$$DATA", 1, 1007).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/secrets::$$DATA", 1, 1008).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/secrets:stream", 1, 1009).reason == "denied_by_rule"
+    // Ordinary names that merely resemble aliases stay allowed.
+    assert sandbox.check(Action.FsRead, "/data/console.txt", 1, 1010).allowed
+    assert sandbox.check(Action.FsRead, "/data/com10", 1, 1011).allowed
+    assert sandbox.check(Action.FsRead, "/data/backup~2024", 1, 1012).allowed
+    assert sandbox.check(Action.FsRead, "/data/archive.tar.gz", 1, 1013).allowed
+    // Patterns cannot carry them either: no dead deny, no alias grant.
+    let policy = Policy.new()
+    assert !policy.allow_fs_read("/data/SECRET~1")
+    assert !policy.deny(Action.FsRead, "/data/con.txt")
+    assert policy.rule_count() == 0
+}
+
+test "differential r2 nfc nfd spellings fold to the denied name" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.deny(Action.FsRead, "/data/ti\u{1ebf}ng")
+    assert policy.deny(Action.FsRead, "/data/\u{439}")
+    assert policy.deny(Action.FsRead, "/data/\u{ac00}")
+    assert policy.deny(Action.FsRead, "/data/\u{1f00}")
+    assert policy.deny(Action.FsRead, "/data/\u{1e69}")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.FsRead, "/data/tie\u{302}\u{301}ng/x", 1, 0).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{438}\u{306}/x", 1, 1).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{1100}\u{1161}/x", 1, 2).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{3b1}\u{313}/x", 1, 3).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/s\u{323}\u{307}/x", 1, 4).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/ok.txt", 1, 5).allowed
+}
+
+test "differential r2 punycode ace labels must decode canonically" {
+    let policy = Policy.new()
+    assert policy.allow(Action.NetConnect, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "xn--bcher-kva.example.com:443", 1, 0).allowed
+    assert sandbox.check(Action.NetConnect, "XN--BCHER-KVA.example.com:443", 1, 1).allowed
+    assert sandbox.check(Action.NetConnect, "xn--n3h.example.com:443", 1, 2).allowed
+    assert sandbox.check(Action.NetConnect, "xn--fsq.example.com:443", 1, 3).allowed
+    assert sandbox.check(Action.NetConnect, "xn--a.example.com:443", 1, 4).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "xn--999999999.example.com:443", 1, 5).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "xn--bcher-kv.example.com:443", 1, 6).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "xn---abc.example.com:443", 1, 7).reason == "bad_host"
+    // A dead ACE deny pattern is refused; a live one matches.
+    let ranged = Policy.new()
+    assert !ranged.deny(Action.NetConnect, "*.xn--a.example.com")
+    assert ranged.allow(Action.NetConnect, "*")
+    assert ranged.deny(Action.NetConnect, "*.xn--bcher-kva.example.com")
+    let ranged_sandbox = Sandbox.new(ranged, Limits.default(), 0)
+    assert ranged_sandbox.check(Action.NetConnect, "www.xn--bcher-kva.example.com:80", 1, 0).reason == "denied_by_rule"
+}
+
+test "differential r2 port overflow leading zero and privileged boundary" {
+    let policy = Policy.new()
+    assert policy.allow(Action.NetConnect, "*")
+    assert policy.allow(Action.NetListen, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "example.com:65535", 1, 0).allowed
+    assert sandbox.check(Action.NetConnect, "example.com:65536", 1, 1).reason == "bad_port"
+    assert sandbox.check(Action.NetConnect, "example.com:0", 1, 2).reason == "bad_port"
+    assert sandbox.check(Action.NetConnect, "example.com:00", 1, 3).reason == "bad_port"
+    assert sandbox.check(Action.NetConnect, "example.com:0443", 1, 4).reason == "bad_port"
+    assert sandbox.check(Action.NetConnect, "example.com:99999999999999999999", 1, 5).reason == "bad_port"
+    assert sandbox.check(Action.NetConnect, "example.com:+443", 1, 6).reason == "bad_port"
+    assert sandbox.check(Action.NetListen, "example.com:1024", 0, 7).allowed
+    assert sandbox.check(Action.NetListen, "example.com:1023", 0, 8).reason == "privileged_port"
+}
+
+test "differential r2 cidr boundaries and embedded deny matching" {
+    let policy = Policy.new()
+    assert !policy.allow_net_connect("10.0.0.1/8")
+    assert !policy.allow_net_connect("0.0.0.1/0")
+    assert !policy.allow_net_connect("10.0.0.0/33")
+    assert !policy.allow_net_connect("10.0.0.0/08")
+    assert !policy.allow_net_connect("fd00::/129")
+    assert !policy.allow_net_connect("::1/0")
+    assert !policy.allow_net_connect("::/96")
+    assert !policy.allow_net_connect("::/104")
+    assert policy.allow_net_connect("0.0.0.0/0")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "8.8.8.8:80", 1, 0).allowed
+    assert sandbox.check(Action.NetConnect, "10.0.0.1:80", 1, 1).reason == "private_address"
+
+    let exact32 = Policy.new()
+    assert exact32.allow_net_connect("10.0.0.1/32")
+    let sandbox32 = Sandbox.new(exact32, Limits.default(), 0)
+    assert sandbox32.check(Action.NetConnect, "10.0.0.1:80", 1, 0).allowed
+    assert !sandbox32.check(Action.NetConnect, "10.0.0.2:80", 1, 1).allowed
+
+    let exact128 = Policy.new()
+    assert exact128.allow_net_connect("fd00::1/128")
+    let sandbox128 = Sandbox.new(exact128, Limits.default(), 0)
+    assert sandbox128.check(Action.NetConnect, "[fd00::1]:80", 1, 0).allowed
+    assert !sandbox128.check(Action.NetConnect, "[fd00::2]:80", 1, 1).allowed
+
+    // A v6 CIDR deny covers the mapped spelling of a v4 resource;
+    // a v6 CIDR allow stays family-exact and grants no v4.
+    let denied = Policy.new()
+    assert denied.allow_net_connect("8.8.8.0/24")
+    assert denied.deny(Action.NetConnect, "::/80")
+    let denied_sandbox = Sandbox.new(denied, Limits.default(), 0)
+    assert denied_sandbox.check(Action.NetConnect, "[::ffff:808:808]:80", 1, 0).reason == "denied_by_rule"
+    let v6only = Policy.new()
+    assert v6only.allow_net_connect("::/0")
+    let v6only_sandbox = Sandbox.new(v6only, Limits.default(), 0)
+    assert v6only_sandbox.check(Action.NetConnect, "[2606:4700:4700::1111]:80", 1, 0).allowed
+    assert v6only_sandbox.check(Action.NetConnect, "8.8.8.8:80", 1, 1).reason == "default_deny"
+
+    // A v4 CIDR deny covers IPv4 embedded in translation forms.
+    let nat64 = Policy.new()
+    assert nat64.allow_net_connect("64:ff9b::/96")
+    assert nat64.deny(Action.NetConnect, "10.0.0.0/8")
+    let nat64_sandbox = Sandbox.new(nat64, Limits.default(), 0)
+    assert nat64_sandbox.check(Action.NetConnect, "[64:ff9b::a00:1]:80", 1, 0).reason == "denied_by_rule"
+    assert nat64_sandbox.check(Action.NetConnect, "[64:ff9b::808:808]:80", 1, 1).allowed
+}
+
+test "differential r2 reserved ipv6 outside global unicast is non-public" {
+    let policy = Policy.new()
+    assert policy.allow(Action.NetConnect, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "[4000::1]:80", 1, 0).reason == "private_address"
+    assert sandbox.check(Action.NetConnect, "[::fffe:0:1]:80", 1, 1).reason == "private_address"
+    assert sandbox.check(Action.NetConnect, "[1000::1]:80", 1, 2).reason == "private_address"
+    assert sandbox.check(Action.NetConnect, "[3fff:1000::1]:80", 1, 3).allowed
+    assert sandbox.check(Action.NetConnect, "[2606:4700:4700::1111]:80", 1, 4).allowed
+    // An explicit exact grant can still name a reserved address.
+    let exact = Policy.new()
+    assert exact.allow_net_connect("[4000::1]:80")
+    let exact_sandbox = Sandbox.new(exact, Limits.default(), 0)
+    assert exact_sandbox.check(Action.NetConnect, "[4000::1]:80", 1, 0).allowed
+}
+
+test "differential r2 audit truncation detected against pinned head" {
+    let sandbox = demo_sandbox()
+    let _ = sandbox.check(Action.FsRead, "/data/a", 1, 1001)
+    let _ = sandbox.check(Action.FsRead, "/data/b", 1, 1002)
+    let entries = sandbox.audit_entries()
+    let head = sandbox.audit_head()
+    assert audit_chain_valid_with_head(entries, head, 2)
+    let prefix: Vec<AuditEntry> = [entries[0].clone()]
+    // The bare chain check sees a valid prefix; the pinned head
+    // and length expose the truncation.
+    assert audit_chain_valid(prefix)
+    assert !audit_chain_valid_with_head(prefix, head, 2)
+    assert !audit_chain_valid_with_head(entries, head, 1)
+    let fresh = demo_sandbox()
+    assert audit_chain_valid_with_head(Vec.new<AuditEntry>(), fresh.audit_head(), 0)
+    assert !audit_chain_valid_with_head(Vec.new<AuditEntry>(), entries[0].hash(), 0)
+}
+
+test "differential r2 fuel deadline and budget boundaries are exact" {
+    let limits = Limits.unlimited().with_deadline_ms(100)
+    let sandbox = Sandbox.new(demo_policy(), limits, 1000)
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 1100).allowed
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 1101).reason == "deadline_exceeded"
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 1100).allowed
+
+    let shim = HostShim.new(demo_sandbox(), 10, 100)
+    assert shim.charge_fuel(0)
+    assert !shim.is_discarded()
+    assert shim.check_memory(100)
+    assert !shim.is_discarded()
+    assert shim.charge_fuel(9)
+    assert shim.charge_fuel(1)
+    assert shim.is_discarded()
+    assert !shim.charge_fuel(0)
+    let shim2 = HostShim.new(demo_sandbox(), 0, 100)
+    assert !shim2.check_memory(101)
+    assert shim2.is_discarded()
+
+    let capped = Limits.unlimited().with_max_ops(2).with_max_bytes_total(10)
+    let capped_sandbox = Sandbox.new(demo_policy(), capped, 0)
+    assert capped_sandbox.check(Action.FsRead, "/data/a", 10, 0).allowed
+    assert capped_sandbox.check(Action.FsRead, "/data/a", 1, 1).reason == "byte_budget_exceeded"
+}
+
+// ---------- differential review round 3 ----------
+
+test "differential r3 nfkc halfwidth enclosed math fold cannot slip past a deny" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.deny(Action.FsRead, "/data/secrets")
+    assert policy.deny(Action.FsRead, "/data/\u{30ab}\u{30bf}\u{30ab}\u{30ca}")
+    assert policy.deny(Action.FsRead, "/data/\u{30ab}\u{30e9}\u{30b9}")
+    assert policy.deny(Action.FsRead, "/data/123")
+    assert policy.deny(Action.FsRead, "/data/cool")
+    assert policy.deny(Action.FsRead, "/data/us")
+    assert policy.deny(Action.FsRead, "/data/\u{682a}")
+    assert policy.deny(Action.FsRead, "/data/\u{30a2}\u{30d1}\u{30fc}\u{30c8}")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    // Parenthesized, squared, negative-squared, negative-circled,
+    // mathematical, superscript, and small-capital spellings.
+    assert sandbox.check(Action.FsRead, "/data/\u{24ae}\u{24a0}\u{249e}\u{24ad}\u{24a0}\u{24af}\u{24ae}", 1, 0).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{1f142}\u{1f134}\u{1f132}\u{1f141}\u{1f134}\u{1f143}\u{1f142}", 1, 1).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{1f182}\u{1f174}\u{1f172}\u{1f181}\u{1f174}\u{1f183}\u{1f182}", 1, 2).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{1f162}\u{1f154}\u{1f152}\u{1f161}\u{1f154}\u{1f163}\u{1f162}", 1, 3).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{1d42c}\u{1d41e}\u{1d41c}\u{1d42b}\u{1d41e}\u{1d42d}\u{1d42c}", 1, 4).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{1d69c}\u{1d68e}\u{1d68c}\u{1d69b}\u{1d68e}\u{1d69d}\u{1d69c}", 1, 5).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{2e2}\u{1d49}\u{1d9c}\u{2b3}\u{1d49}\u{1d57}\u{2e2}", 1, 6).reason == "denied_by_rule"
+    // Variation selector and tag characters inside the name drop.
+    assert sandbox.check(Action.FsRead, "/data/sec\u{fe0f}rets", 1, 7).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/secrets\u{e0061}", 1, 8).reason == "denied_by_rule"
+    // Halfwidth katakana meets the fullwidth deny, voiced or not.
+    assert sandbox.check(Action.FsRead, "/data/\u{ff76}\u{ff80}\u{ff76}\u{ff85}", 1, 9).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{ff76}\u{ff9e}\u{ff97}\u{ff7d}", 1, 10).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{30ac}\u{30e9}\u{30b9}", 1, 11).reason == "denied_by_rule"
+    // Enclosed digits in every enclosure style.
+    assert sandbox.check(Action.FsRead, "/data/\u{2474}\u{2475}\u{2476}", 1, 12).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{2488}\u{2489}\u{248a}", 1, 13).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{24f5}\u{24f6}\u{24f7}", 1, 14).reason == "denied_by_rule"
+    // Squared word, regional indicators, enclosed CJK, square
+    // katakana word.
+    assert sandbox.check(Action.FsRead, "/data/\u{1f192}", 1, 15).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{1f1fa}\u{1f1f8}", 1, 16).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{3231}", 1, 17).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{3300}", 1, 18).reason == "denied_by_rule"
+    // Dot look-alikes are traversal; an invisible-only segment
+    // cannot hide the denied segment behind it.
+    assert sandbox.check(Action.FsRead, "/data/x/\u{b7}\u{b7}/secrets", 1, 19).reason == "path_traversal"
+    assert sandbox.check(Action.FsRead, "/data/\u{200b}/secrets", 1, 20).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/ok.txt", 1, 21).allowed
+    // Halfwidth Hangul jamo meet the syllable deny.
+    let hangul = Policy.new()
+    assert hangul.allow_fs_read("/data")
+    assert hangul.deny(Action.FsRead, "/data/\u{ac00}")
+    let hangul_sandbox = Sandbox.new(hangul, Limits.default(), 0)
+    assert hangul_sandbox.check(Action.FsRead, "/data/\u{ffa1}\u{ffc2}", 1, 0).reason == "denied_by_rule"
+}
+
+test "differential r3 latin extended d and lookalikes fold to the denied name" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.deny(Action.FsRead, "/data/secrets")
+    assert policy.deny(Action.FsRead, "/data/aa")
+    assert policy.deny(Action.FsRead, "/data/et")
+    assert policy.deny(Action.FsRead, "/data/is")
+    assert policy.deny(Action.FsRead, "/data/th")
+    assert policy.deny(Action.FsRead, "/data/\u{3b2}")
+    assert policy.deny(Action.FsRead, "/data/\u{3c9}")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    // Insular / oblique-stroke / swash s, small capitals, IPA s.
+    assert sandbox.check(Action.FsRead, "/data/\u{a785}ecret\u{a785}", 1, 0).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{a7a8}ecret\u{a7a8}", 1, 1).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{2c7e}ecret\u{2c7e}", 1, 2).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{a731}\u{1d07}\u{1d04}\u{280}\u{1d07}\u{1d1b}\u{a731}", 1, 3).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{282}ecret\u{282}", 1, 4).reason == "denied_by_rule"
+    // Extended-D ligature/abbreviation letters.
+    assert sandbox.check(Action.FsRead, "/data/\u{a733}", 1, 5).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{a76b}", 1, 6).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{a76d}", 1, 7).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{a76f}", 1, 8).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/\u{a765}", 1, 9).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{a7b5}", 1, 10).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{a7b7}", 1, 11).reason == "denied_by_rule"
+    // Look-alike spellings of a reserved device name are refused
+    // as the device, not serviced as a file.
+    assert sandbox.check(Action.FsRead, "/data/\u{1f132}\u{1f13e}\u{1f13d}", 1, 12).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/\u{1d41c}\u{1d428}\u{1d427}", 1, 13).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/ok.txt", 1, 14).allowed
+}
+
+test "differential r3 idna sharp s final sigma and mapped labels meet the deny" {
+    let policy = Policy.new()
+    assert policy.allow_net_connect("*.example.de")
+    assert policy.deny(Action.NetConnect, "fass.example.de")
+    assert policy.deny(Action.NetConnect, "strasse.example.de")
+    assert policy.deny(Action.NetConnect, "xn--0xai.example.de")
+    assert policy.deny(Action.NetConnect, "xn--4ca.example.de")
+    assert policy.deny(Action.NetConnect, "ss.example.de")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    // faß / straße under a transitional resolver is fass/strasse.
+    assert sandbox.check(Action.NetConnect, "xn--fa-hia.example.de:443", 1, 0).reason == "denied_by_rule"
+    assert sandbox.check(Action.NetConnect, "xn--strae-oqa.example.de:443", 1, 1).reason == "denied_by_rule"
+    // Final sigma meets the sigma deny; uppercase and fullwidth
+    // U-labels meet the lowercase/plain deny.
+    assert sandbox.check(Action.NetConnect, "xn--0xag.example.de:443", 1, 2).reason == "denied_by_rule"
+    assert sandbox.check(Action.NetConnect, "xn--7ba.example.de:443", 1, 3).reason == "denied_by_rule"
+    assert sandbox.check(Action.NetConnect, "xn--mi7cja4ba.example.de:443", 1, 4).reason == "denied_by_rule"
+    // Capital sharp s and bare ß fold to ss.
+    assert sandbox.check(Action.NetConnect, "xn--kkg.example.de:443", 1, 5).reason == "denied_by_rule"
+    assert sandbox.check(Action.NetConnect, "xn--zca.example.de:443", 1, 6).reason == "denied_by_rule"
+    assert sandbox.check(Action.NetConnect, "ok.example.de:443", 1, 7).allowed
+
+    // The reverse direction: an ACE deny refuses the plain
+    // spelling, and a deny suffix covers the folded subdomain.
+    let reverse = Policy.new()
+    assert reverse.allow_net_connect("*.example.de")
+    assert reverse.deny(Action.NetConnect, "xn--fa-hia.example.de")
+    assert reverse.deny(Action.NetConnect, "*.fass.example.org")
+    let reverse_sandbox = Sandbox.new(reverse, Limits.default(), 0)
+    assert reverse_sandbox.check(Action.NetConnect, "fass.example.de:443", 1, 0).reason == "denied_by_rule"
+    assert reverse_sandbox.check(Action.NetConnect, "www.xn--fa-hia.example.org:443", 1, 1).reason == "denied_by_rule"
+
+    // Allow rules never match the folded form: an exact fass
+    // grant does not bless the ß spelling.
+    let exact = Policy.new()
+    assert exact.allow_net_connect("fass.example.de:443")
+    let exact_sandbox = Sandbox.new(exact, Limits.default(), 0)
+    assert exact_sandbox.check(Action.NetConnect, "fass.example.de:443", 1, 0).allowed
+    assert exact_sandbox.check(Action.NetConnect, "xn--fa-hia.example.de:443", 1, 1).reason == "default_deny"
+}
+
+test "differential r3 idna folded metadata private and separator labels refused" {
+    let policy = Policy.new()
+    assert policy.allow(Action.NetConnect, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    // Fullwidth spellings of metadata.google.internal and of a
+    // private suffix, ACE-encoded label by label.
+    assert sandbox.check(Action.NetConnect, "xn--mi7caakd1cwcd.xn--qi7cdauna.xn--mi7chalohb1ao:443", 1, 0).reason == "metadata_endpoint"
+    assert sandbox.check(Action.NetConnect, "example.xn--mi7cd0acm:443", 1, 1).reason == "private_address"
+    // Separator, variation-selector, account-of, tone-only, and
+    // enclosed-digit-TLD U-labels are malformed, never public.
+    assert sandbox.check(Action.NetConnect, "xn--evilexample-7e3j.example.com:443", 1, 2).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "xn--a-i89h.example.com:443", 1, 3).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "xn--z1g.example.com:443", 1, 4).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "xn--318a.example.com:443", 1, 5).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "example.xn--orh:443", 1, 6).reason == "bad_host"
+    assert sandbox.check(Action.NetConnect, "example.com:443", 1, 7).allowed
+    // AuditEvent is vocabulary, not a service action or a rule.
+    assert sandbox.check(Action.AuditEvent, "x", 0, 8).reason == "bad_action"
+    let no_rule = Policy.new()
+    assert !no_rule.allow(Action.AuditEvent, "*")
+    assert no_rule.rule_count() == 0
+}
+
+test "differential r3 audit completeness rule generation and host events" {
+    let sandbox = demo_sandbox()
+    let allowed = sandbox.check(Action.FsRead, "/data/a", 1, 1001)
+    assert allowed.allowed
+    assert allowed.generation == sandbox.generation()
+    assert sandbox.decision_current(allowed)
+    let denied = sandbox.check(Action.FsRead, "/data/secrets/key", 1, 1002)
+    assert denied.reason == "denied_by_rule"
+    let entries = sandbox.audit_entries()
+    // The deciding rule and grant generation are in the record,
+    // the hash, and the rendered line.
+    assert entries[0].rule_index() == allowed.rule_index
+    assert entries[1].rule_index() == denied.rule_index
+    assert entries[1].generation() == sandbox.generation()
+    assert sandbox.render_audit().contains("|${denied.rule_index}|${sandbox.generation()}|")
+    assert audit_chain_valid(entries)
+    let fingerprint = sandbox.policy_fingerprint()
+    // Clock repair and discard are chained events, not trailers
+    // only; counts still describe guest checks only.
+    sandbox.recover_clock(1003)
+    sandbox.discard_at(1004, "trap")
+    sandbox.discard_at(1005, "trap")
+    assert sandbox.audit_len() == 4
+    assert sandbox.audit_entries()[2].reason() == "clock_recovered"
+    assert sandbox.audit_entries()[3].reason() == "instance_discarded"
+    assert sandbox.audit_entries()[3].resource() == "trap"
+    assert sandbox.allowed_count() == 1
+    assert sandbox.denied_count() == 1
+    assert sandbox.verify_audit()
+    assert !sandbox.decision_current(allowed)
+    assert sandbox.policy_fingerprint() == fingerprint
+
+    // A full audit log reports the dropped sequence range.
+    let limits = Limits.unlimited().with_max_audit_entries(1)
+    let capped = Sandbox.new(demo_policy(), limits, 0)
+    assert capped.check(Action.FsRead, "/data/a", 1, 0).allowed
+    assert capped.check(Action.FsRead, "/data/b", 1, 1).reason == "audit_full"
+    assert capped.check(Action.FsRead, "/data/c", 1, 2).reason == "audit_full"
+    assert capped.audit_dropped() == 2
+    assert capped.audit_dropped_first_seq() == 2
+    assert capped.audit_dropped_last_seq() == 3
+}
+
+test "differential r3 capability revocation narrows live grants only" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.allow_fs_read("/public")
+    assert policy.deny(Action.FsRead, "/data/secrets")
+    assert policy.allow_net_connect("xn--fa-hia.example.de:443")
+    assert policy.allow_env("APP_*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    let before = sandbox.check(Action.FsRead, "/data/a", 1, 0)
+    assert before.allowed
+    assert sandbox.decision_current(before)
+    let fingerprint = sandbox.policy_fingerprint()
+    // Revoke by folded spelling; the outstanding Decision goes
+    // stale and the grant is gone, the deny and other grants stay.
+    assert sandbox.revoke_allow(Action.FsRead, "/DATA", 1) == 1
+    assert !sandbox.decision_current(before)
+    assert sandbox.policy_fingerprint() != fingerprint
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 2).reason == "default_deny"
+    assert sandbox.check(Action.FsRead, "/public/a", 1, 3).allowed
+    // Revoking the ß grant by its ss spelling.
+    assert sandbox.revoke_allow(Action.NetConnect, "fass.example.de:443", 4) == 1
+    assert sandbox.check(Action.NetConnect, "xn--fa-hia.example.de:443", 1, 5).reason == "default_deny"
+    // A deny rule can never be revoked, and a malformed or absent
+    // pattern is a recorded no-op that bumps nothing.
+    let generation = sandbox.generation()
+    assert sandbox.revoke_allow(Action.FsRead, "/data/secrets", 6) == 0
+    assert sandbox.revoke_allow(Action.FsRead, "relative", 7) == 0
+    assert sandbox.generation() == generation
+    assert sandbox.check(Action.FsRead, "/data/secrets/key", 1, 8).reason == "denied_by_rule"
+    // Strip an action entirely; env grant dies, fs grant stays.
+    assert sandbox.revoke_all_allows(Action.EnvRead, 9) == 1
+    assert sandbox.check(Action.EnvRead, "APP_X", 0, 10).reason == "default_deny"
+    assert sandbox.check(Action.FsRead, "/public/a", 1, 11).allowed
+    assert sandbox.render_audit().contains("grant_revoked")
+    assert sandbox.render_audit().contains("grant_revoke_noop")
+    assert sandbox.verify_audit()
+
+    // Policy-level revocation before freezing, star precision.
+    let built = Policy.new()
+    assert built.allow(Action.FsRead, "*")
+    assert built.allow_fs_read("/data")
+    assert built.revoke_allow(Action.FsRead, "*") == 1
+    assert built.rule_count() == 1
+    assert built.revoke_all_allows(Action.FsRead) == 1
+    assert built.rule_count() == 0
+
+    // Revocation takes effect even when the audit log is full:
+    // the event is dropped and counted, the grant still dies.
+    let limits = Limits.unlimited().with_max_audit_entries(1)
+    let capped = Sandbox.new(demo_policy(), limits, 0)
+    assert capped.check(Action.FsRead, "/data/a", 1, 0).allowed
+    assert capped.revoke_allow(Action.FsRead, "/data", 1) == 1
+    assert capped.audit_dropped() == 1
+    assert capped.check(Action.FsRead, "/data/a", 1, 2).reason == "audit_full"
+}
+
+test "differential r3 memory limit boundary pages and initial memory" {
+    // Exact cap in pages is allowed; one page past discards.
+    let shim = HostShim.new(demo_sandbox(), 0, 131072)
+    assert shim.check_memory_pages(2)
+    assert !shim.is_discarded()
+    assert shim.memory_used() == 131072
+    assert shim.service_env("APP_X", 1001).allowed
+    assert !shim.check_memory_pages(3)
+    assert shim.is_discarded()
+    assert shim.render_audit().contains("memory_exceeded")
+    assert shim.verify_audit()
+    // A cap that is not a page multiple: floor pages fit, the
+    // next page's byte size is past the cap and discards.
+    let odd = HostShim.new(demo_sandbox(), 0, 100000)
+    assert odd.check_memory_pages(1)
+    assert !odd.check_memory_pages(2)
+    assert odd.is_discarded()
+    // A huge page count cannot wrap the byte product under the cap.
+    let huge = HostShim.new(demo_sandbox(), 0, 1048576)
+    assert !huge.check_memory_pages(281474976710656)
+    assert huge.is_discarded()
+    assert huge.memory_used() == 18446744073709551615
+    // Initial memory is judged at construction: at cap allowed,
+    // past cap discarded before any service call.
+    let at_cap = HostShim.new_with_initial_memory(demo_sandbox(), 0, 1024, 1024)
+    assert !at_cap.is_discarded()
+    assert at_cap.service_env("APP_X", 1001).allowed
+    let over = HostShim.new_with_initial_memory(demo_sandbox(), 0, 1024, 1025)
+    assert over.is_discarded()
+    assert over.service_env("APP_X", 1001).reason == "instance_discarded"
+    let over_pages = HostShim.new_with_initial_memory_pages(demo_sandbox(), 0, 65536, 2)
+    assert over_pages.is_discarded()
+    // Shrink then regrow to exactly the cap stays live.
+    let regrow = HostShim.new(demo_sandbox(), 0, 2048)
+    assert regrow.check_memory(2048)
+    assert regrow.check_memory(0)
+    assert regrow.check_memory(2048)
+    assert !regrow.is_discarded()
+    assert regrow.service_env("APP_X", 1001).allowed
+}
+
+
+test "differential r4 arabic presentation forms fold to the denied name" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.deny(Action.FsRead, "/data/\u{627}\u{644}\u{644}\u{647}")
+    assert policy.deny(Action.FsRead, "/data/\u{633}\u{644}\u{627}\u{645}")
+    assert policy.deny(Action.FsRead, "/data/\u{644}\u{627}")
+    let s = Sandbox.new(policy, Limits.unlimited(), 0)
+    // Allah ligature, lam-alef ligature, isolated/initial/medial/
+    // final forms spelling the denied word, harakat-bearing form.
+    assert s.check(Action.FsRead, "/data/\u{fdf2}/x", 1, 1).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{fefb}/x", 1, 2).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{feb3}\u{fedf}\u{fe8e}\u{fee2}/x", 1, 3).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{feb1}\u{fedd}\u{fe8d}\u{fee1}/x", 1, 4).reason == "denied_by_rule"
+    // Revoking the plain grant by its presentation spelling.
+    let grant = Policy.new()
+    assert grant.allow_fs_read("/data/\u{627}\u{644}\u{644}\u{647}")
+    let live = Sandbox.new(grant, Limits.unlimited(), 0)
+    assert live.revoke_allow(Action.FsRead, "/data/\u{fdf2}", 1) == 1
+    assert live.check(Action.FsRead, "/data/\u{627}\u{644}\u{644}\u{647}/x", 1, 2).reason == "default_deny"
+}
+
+test "differential r4 cjk compatibility ideographs fold to the denied name" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.deny(Action.FsRead, "/data/\u{8c48}")
+    assert policy.deny(Action.FsRead, "/data/\u{4fae}")
+    assert policy.deny(Action.FsRead, "/data/\u{4f60}")
+    let s = Sandbox.new(policy, Limits.unlimited(), 0)
+    assert s.check(Action.FsRead, "/data/\u{f900}/x", 1, 1).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{fa30}/x", 1, 2).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{2f804}/x", 1, 3).reason == "denied_by_rule"
+    // A compatibility ideograph with no decomposition (U+FA0E)
+    // folds to itself and stays serviceable under the allow.
+    assert s.check(Action.FsRead, "/data/\u{fa0e}/x", 1, 4).allowed
+}
+
+test "differential r4 mathematical greek folds to the denied name" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.deny(Action.FsRead, "/data/\u{3b1}")
+    assert policy.deny(Action.FsRead, "/data/\u{3c9}")
+    assert policy.deny(Action.FsRead, "/data/\u{3c0}")
+    assert policy.deny(Action.FsRead, "/data/\u{3c3}")
+    let s = Sandbox.new(policy, Limits.unlimited(), 0)
+    assert s.check(Action.FsRead, "/data/\u{1d6c2}/x", 1, 1).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{1d6a8}/x", 1, 2).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{1d714}/x", 1, 3).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{1d7c9}/x", 1, 4).reason == "denied_by_rule"
+    assert s.check(Action.FsRead, "/data/\u{1d6e1}/x", 1, 5).reason == "denied_by_rule"
+    // Final sigma symbol spelling meets the sigma deny.
+    assert s.check(Action.FsRead, "/data/\u{1d6d3}/x", 1, 6).reason == "denied_by_rule"
+}
+
+test "differential r4 idna bidi and context labels refused" {
+    let policy = Policy.new()
+    assert policy.allow(Action.NetConnect, "*")
+    let s = Sandbox.new(policy, Limits.unlimited(), 0)
+    // Mixed RTL/LTR, digit-first RTL, AN+EN mixing, Arabic digit
+    // sets mixing: bidi-invalid in a strict resolver.
+    assert !s.check(Action.NetConnect, "xn--a-0hcd.example.com:443", 1, 1).allowed
+    assert !s.check(Action.NetConnect, "xn--a-zhcd.example.com:443", 1, 2).allowed
+    assert !s.check(Action.NetConnect, "xn--a-zmc9a3dg.example.com:443", 1, 3).allowed
+    assert !s.check(Action.NetConnect, "xn--1-0hcd.example.com:443", 1, 4).allowed
+    assert !s.check(Action.NetConnect, "xn--3-9pcd.example.com:443", 1, 5).allowed
+    assert !s.check(Action.NetConnect, "xn--9hb20a.example.com:443", 1, 6).allowed
+    // Leading combining marks: Hebrew point, Arabic harakat,
+    // Devanagari nukta.
+    assert !s.check(Action.NetConnect, "xn--7cb8d.example.com:443", 1, 7).allowed
+    assert !s.check(Action.NetConnect, "xn--mgbx5cf0a.example.com:443", 1, 8).allowed
+    assert !s.check(Action.NetConnect, "xn--52b.example.com:443", 1, 9).allowed
+    // Context: geresh after Latin, Greek numeral sign after Latin.
+    assert !s.check(Action.NetConnect, "xn--ab-vod.example.com:443", 1, 10).allowed
+    assert !s.check(Action.NetConnect, "xn--ab-63b.example.com:443", 1, 11).allowed
+    // A bidi-invalid deny pattern is refused at build time, not
+    // left as a dead rule.
+    assert !policy.deny(Action.NetConnect, "xn--a-0hcd.example.com")
+    // Valid RTL, Hebrew geresh, and Arabic-Indic digit labels
+    // still pass under the wildcard.
+    assert s.check(Action.NetConnect, "xn--mgbx5cf.example.com:443", 1, 12).allowed
+    assert s.check(Action.NetConnect, "xn--4dbc.example.com:443", 1, 13).allowed
+    assert s.check(Action.NetConnect, "xn--4db4e.example.com:443", 1, 14).allowed
+    assert s.check(Action.NetConnect, "xn--9hbc.example.com:443", 1, 15).allowed
+}
+
+test "differential r4 audit byte ceiling counts rendered escape expansion" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    let name = "/data/"
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        name.push("\u{e9}")
+        i = i + 1
+    }
+    // Stored bytes alone cost 683; the rendered line is 1319.
+    // A ceiling between the two must refuse the check as
+    // audit_full instead of storing a record whose rendering
+    // busts the ceiling.
+    let tight = Sandbox.new(policy, Limits.unlimited().with_max_audit_bytes(1000), 0)
+    let refused = tight.check(Action.FsRead, name, 1, 0)
+    assert !refused.allowed
+    assert refused.reason == "audit_full"
+    assert tight.audit_len() == 0
+    // A ceiling at the rendered length stores it, and the
+    // accounting never under-reports the rendered log.
+    let exact = Sandbox.new(policy, Limits.unlimited().with_max_audit_bytes(1319), 0)
+    assert exact.check(Action.FsRead, name, 1, 0).allowed
+    assert exact.render_audit().len() == 1319
+    assert exact.audit_bytes_used() >= exact.render_audit().len()
+    assert exact.audit_bytes_used() <= 1319
+    // Resolved-path records (both spellings, escaped) likewise.
+    let shim = HostShim.new(
+        Sandbox.new(policy, Limits.unlimited().with_max_audit_bytes(4000), 0), 0, 0)
+    let long = "/data/"
+    let j: u64 = 0
+    loop {
+        if j >= 500 { break }
+        long.push("\u{e9}")
+        j = j + 1
+    }
+    let via_shim = shim.service_fs(Action.FsRead, long, long, 1, 0)
+    assert !via_shim.allowed
+    assert via_shim.reason == "audit_full"
+    assert shim.render_audit().len() <= 4000
+}
+
+test "differential r4 decision forged mutated replayed or cross-session is not current" {
+    let s = demo_sandbox()
+    let d = s.check(Action.FsRead, "/data/a", 1, 1001)
+    assert d.allowed
+    assert s.decision_current(d)
+    assert s.decision_current_for(Action.FsRead, d, 1001)
+    // Forged from public fields, mutated canonical, wrong seq.
+    let forged = Decision { allowed: true, reason: "allowed_by_rule", rule_index: 0, seq: 999, canonical: "/etc/passwd", generation: s.generation() }
+    assert !s.decision_current(forged)
+    let mutated = d
+    mutated.canonical = "/etc/passwd"
+    assert !s.decision_current(mutated)
+    let wrong_seq = d
+    wrong_seq.seq = 999
+    assert !s.decision_current(wrong_seq)
+    // Cross-session: a fresh sandbox holds no such record.
+    let other = Sandbox.new(Policy.new(), Limits.default(), 1000)
+    assert !other.decision_current(d)
+    // Cross-action: an fs.read grant is not a net.connect grant.
+    assert !s.decision_current_for(Action.NetConnect, d, 1001)
+    assert !s.consume_decision_for(Action.NetConnect, d, 1001)
+    // One-shot: consume once, replay is stale.
+    assert s.consume_decision_for(Action.FsRead, d, 1002)
+    assert !s.decision_current(d)
+    assert !s.consume_decision_for(Action.FsRead, d, 1003)
+    // Past-deadline servicing is stale without any revocation.
+    let limits = Limits.unlimited().with_deadline_ms(100)
+    let timed = Sandbox.new(demo_policy(), limits, 0)
+    let early = timed.check(Action.FsRead, "/data/a", 1, 0)
+    assert early.allowed
+    assert timed.decision_current_for(Action.FsRead, early, 100)
+    assert !timed.decision_current_for(Action.FsRead, early, 101)
+    assert !timed.consume_decision_for(Action.FsRead, early, 1000)
+    // Revocation still stales an unconsumed decision.
+    let live = demo_sandbox()
+    let pending = live.check(Action.FsRead, "/data/a", 1, 1001)
+    assert live.revoke_allow(Action.FsRead, "/data", 1002) == 1
+    assert !live.decision_current(pending)
+    assert !live.consume_decision_for(Action.FsRead, pending, 1003)
+}
+
+test "differential r4 fuel exhaustion boundary exact and distinguishable" {
+    let shim = HostShim.new(demo_sandbox(), 10, 0)
+    assert shim.fuel_metered()
+    assert !shim.fuel_exhausted()
+    assert shim.charge_fuel(0)
+    assert !shim.is_discarded()
+    assert shim.charge_fuel(9)
+    assert shim.fuel_left() == 1
+    assert !shim.is_discarded()
+    // Spending the last unit is within budget (true) and still
+    // discards: no further guest work on a zero balance.
+    assert shim.charge_fuel(1)
+    assert shim.fuel_exhausted()
+    assert shim.is_discarded()
+    assert !shim.charge_fuel(0)
+    assert shim.service_env("APP_X", 1001).reason == "instance_discarded"
+    // Overspend discards and refuses the charge itself.
+    let over = HostShim.new(demo_sandbox(), 10, 0)
+    assert !over.charge_fuel(11)
+    assert over.is_discarded()
+    assert over.fuel_exhausted()
+    // Unmetered zero budget is distinguishable from exhausted.
+    let open = HostShim.new(demo_sandbox(), 0, 0)
+    assert !open.fuel_metered()
+    assert !open.fuel_exhausted()
+    assert open.charge_fuel(18446744073709551615)
+    assert !open.is_discarded()
+    // Exact exhaustion stales an outstanding decision.
+    let raced = HostShim.new(demo_sandbox(), 5, 0)
+    let d = raced.service_fs(Action.FsRead, "/data/a", "/data/a", 1, 1001)
+    assert d.allowed
+    assert raced.decision_current_for(Action.FsRead, d, 1001)
+    assert raced.charge_fuel(5)
+    assert !raced.decision_current(d)
+    assert !raced.consume_decision_for(Action.FsRead, d, 1002)
+}
+
+test "differential r4 host import capability confusion refused" {
+    let shim = HostShim.new(demo_sandbox(), 0, 0)
+    // service_fs with a non-filesystem action, including the
+    // host-only audit vocabulary word.
+    assert shim.service_fs(Action.NetConnect, "/data/a", "/data/a", 1, 1001).reason == "not_fs_action"
+    assert shim.service_fs(Action.EnvRead, "/data/a", "/data/a", 1, 1002).reason == "not_fs_action"
+    assert shim.service_fs(Action.StdioWrite, "/data/a", "/data/a", 1, 1003).reason == "not_fs_action"
+    assert shim.service_fs(Action.AuditEvent, "/data/a", "/data/a", 1, 1004).reason == "not_fs_action"
+    assert shim.service_fs(Action.NetListen, "/data/a", "/data/a", 1, 1005).reason == "not_fs_action"
+    // A read grant does not service a write through the fs door.
+    assert !shim.service_fs(Action.FsWrite, "/data/a", "/data/a", 1, 1006).allowed
+    // Grants do not cross doors: listen is not connect, env is
+    // not stdio, stdio is not env.
+    let policy = Policy.new()
+    assert policy.allow_net_listen("127.0.0.1:8080")
+    assert policy.allow_env("APP_*")
+    assert policy.allow_stdio("stdout")
+    let doors = HostShim.new(Sandbox.new(policy, Limits.unlimited(), 0), 0, 0)
+    assert !doors.service_connect("127.0.0.1:8080", ["127.0.0.1"], 1, 1).allowed
+    assert doors.service_listen("127.0.0.1:8080", 2).allowed
+    assert !doors.service_stdio("stderr", 1, 3).allowed
+    assert !doors.service_env("stdout", 4).allowed
+    assert !doors.service_fs(Action.FsRead, "/data/a", "/data/a", 1, 5).allowed
+    // Env value size is chargeable; an oversized value denies
+    // under the per-op ceiling instead of riding the op budget.
+    let capped = HostShim.new(
+        Sandbox.new(policy, Limits.unlimited().with_max_bytes_per_op(10), 0), 0, 0)
+    assert capped.service_env_bytes("APP_X", 10, 1).allowed
+    assert capped.service_env_bytes("APP_X", 11, 2).reason == "op_too_large"
+}
+
+
+test "differential r5 local-use nat64 metadata reconstructed per rfc6052" {
+    // 64:ff9b:1::/48 embeds the IPv4 around the u octet:
+    // 169.254.169.254 is 64:ff9b:1:a9fe:a9:fe00:: and
+    // 100.100.100.200 is 64:ff9b:1:6464:64:c800::. An explicit
+    // allow on the whole local-use prefix must not reach either.
+    let policy = Policy.new()
+    assert policy.allow_net_connect("64:ff9b:1::/48")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "[64:ff9b:1:a9fe:a9:fe00::]:80", 1, 0).reason == "metadata_endpoint"
+    assert sandbox.check(Action.NetConnect, "[64:ff9b:1:6464:64:c800::]:80", 1, 1).reason == "metadata_endpoint"
+    // The same encoding as a resolved answer is metadata too.
+    let named = Policy.new()
+    assert named.allow_net_connect("*.example.com:443")
+    assert named.allow_net_connect("64:ff9b:1::/48")
+    let named_sandbox = Sandbox.new(named, Limits.default(), 0)
+    assert named_sandbox.check_resolved_connect("api.example.com:443", ["[64:ff9b:1:a9fe:a9:fe00::]"], 1, 0).reason == "metadata_endpoint"
+    // Helpers agree: no canonical form, never public.
+    assert canonical_net_host("[64:ff9b:1:a9fe:a9:fe00::]:80") is .None
+    assert !net_host_is_public("[64:ff9b:1:a9fe:a9:fe00::]:80")
+    // An exact allow naming the embedding is refused at build
+    // time, in CIDR and host spelling alike.
+    let exact = Policy.new()
+    assert !exact.allow_net_connect("64:ff9b:1:a9fe:a9:fe00::/128")
+    assert !exact.allow_net_connect("[64:ff9b:1:a9fe:a9:fe00::]:80")
+    // A non-metadata local-use destination under the explicit
+    // prefix grant still works (8.8.8.8 encodes as below).
+    assert sandbox.check(Action.NetConnect, "[64:ff9b:1:808:8:800::]:80", 1, 2).allowed
+}
+
+test "differential r5 local-use nat64 embedded ipv4 caught by v4 deny" {
+    // 10.0.0.1 encodes as 64:ff9b:1:a00:0:100::; a v4 /32 deny
+    // on the embedded address beats the v6 prefix allow.
+    let policy = Policy.new()
+    assert policy.allow_net_connect("64:ff9b:1::/48")
+    assert policy.deny(Action.NetConnect, "10.0.0.1/32")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.NetConnect, "[64:ff9b:1:a00:0:100::]:80", 1, 0).reason == "denied_by_rule"
+    // A neighbouring embedded address is not caught by the /32.
+    assert sandbox.check(Action.NetConnect, "[64:ff9b:1:a00:0:200::]:80", 1, 1).allowed
+}
+
+test "differential r5 resolved address flood cannot amplify audit" {
+    let policy = Policy.new()
+    assert policy.allow_net_connect("*.example.com:443")
+    let sandbox = Sandbox.new(policy, Limits.unlimited(), 0)
+    let many: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        if i >= 5000 { break }
+        many.push("8.8.8.8")
+        i = i + 1
+    }
+    let decision = sandbox.check_resolved_connect("api.example.com:443", many, 1, 0)
+    assert !decision.allowed
+    assert decision.reason == "dns_too_many_addresses"
+    // At most 16 addresses rendered, the rest one summary.
+    assert sandbox.render_audit().len() < 8192
+    assert sandbox.render_audit().contains("<4984 more resolved addresses omitted>")
+    // An oversized item past the cap does not change the
+    // length-first refusal or leak into the record.
+    let over = Sandbox.new(policy, Limits.unlimited(), 0)
+    let items: Vec<str> = []
+    let j: u64 = 0
+    loop {
+        if j >= 16 { break }
+        items.push("8.8.8.8")
+        j = j + 1
+    }
+    items.push(long_string(5000))
+    assert over.check_resolved_connect("api.example.com:443", items, 1, 0).reason == "dns_too_many_addresses"
+    assert over.render_audit().len() < 8192
+    assert !over.render_audit().contains(long_string(100))
+}
+
+test "differential r5 big reverse solidus is a refused separator" {
+    // U+29F9 in either position a separator would hide the
+    // denied segment behind: refused before rules, like the
+    // other solidus look-alikes, in resources and patterns.
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.FsRead, "/data\u{29f9}secrets/key.pem", 1, 1001).reason == "unicode_separator"
+    assert sandbox.check(Action.FsRead, "/data/secrets\u{29f9}key.pem", 1, 1002).reason == "unicode_separator"
+    assert canonical_fs_path("/data\u{29f9}secrets/key.pem") is .None
+    let policy = Policy.new()
+    assert !policy.allow_fs_read("/data\u{29f9}secrets")
+    // The ordinary path still works.
+    assert sandbox.check(Action.FsRead, "/data/ok.txt", 1, 1003).allowed
+}
+
+test "differential r5 audit event abi code is vocabulary not authority" {
+    // Code 8 stays valid vocabulary (ABI v3, no renumbering),
+    // but it is never a guest service action or a rule.
+    assert sandbox_abi_version() == 3
+    assert sandbox_action_valid(8) == 1
+    assert sandbox_action_valid(9) == 0
+    assert action_from_code(8) is .Some(Action.AuditEvent)
+    let policy = Policy.new()
+    assert !policy.allow(Action.AuditEvent, "*")
+    assert !policy.deny(Action.AuditEvent, "*")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.AuditEvent, "x", 0, 0).reason == "bad_action"
+}
+
+test "audit: fullwidth capital digit fold, budget overflow, ipv6 cidr" {
+    // Fullwidth capitals fold through ASCII case to the denied
+    // lowercase segment; fullwidth digits fold to digits (the
+    // audit found capitals never matching and digits folding to
+    // letters p..y).
+    let sandbox = demo_sandbox()
+    assert sandbox.check(Action.FsRead, "/data/ＳＥＣＲＥＴＳ/key.pem", 1, 1001).reason == "denied_by_rule"
+    let digits = Policy.new()
+    assert digits.allow_fs_read("/data")
+    assert digits.deny(Action.FsRead, "/data/file9")
+    assert digits.deny(Action.FsRead, "/data/filep")
+    let digit_sandbox = Sandbox.new(digits, Limits.default(), 0)
+    assert digit_sandbox.check(Action.FsRead, "/data/file９", 1, 0).reason == "denied_by_rule"
+    assert digit_sandbox.check(Action.FsRead, "/data/file０", 1, 1).allowed
+    // Byte budget: a count near u64::MAX denies, never wraps.
+    let limits = Limits.unlimited().with_max_bytes_total(100)
+    let budgeted = Sandbox.new(demo_policy(), limits, 0)
+    assert budgeted.check(Action.FsRead, "/data/a", 60, 0).allowed
+    assert budgeted.check(Action.FsRead, "/data/b", 18446744073709551615, 1).reason == "byte_budget_exceeded"
+    assert budgeted.bytes_used() == 60
+    // IPv6 public classification and mapped-CIDR matching.
+    assert !net_host_is_public("[fe80::1]:80")
+    assert !net_host_is_public("[fd00:ec2::254]:80")
+    assert !net_host_is_public("[::ffff:10.0.0.1]:80")
+    assert !net_host_is_public("[64:ff9b::a00:1]:80")
+    assert net_host_is_public("[2606:4700:4700::1111]:80")
+    let policy = Policy.new()
+    assert policy.allow(Action.NetConnect, "*")
+    assert policy.deny(Action.NetConnect, "::ffff:10.0.0.0/104")
+    assert policy.deny(Action.NetConnect, "fd00::/8")
+    let net = Sandbox.new(policy, Limits.default(), 0)
+    assert net.check(Action.NetConnect, "[::ffff:10.2.3.4]:443", 1, 0).reason == "denied_by_rule"
+    assert net.check(Action.NetConnect, "10.2.3.4:443", 1, 1).reason == "denied_by_rule"
+    assert net.check(Action.NetConnect, "[fd00::1]:443", 1, 2).reason == "denied_by_rule"
 }
