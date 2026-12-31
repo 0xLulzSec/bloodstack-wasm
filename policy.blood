@@ -13,14 +13,35 @@ namespace bloodstack_wasm
 // Semantics are fail-closed throughout:
 //   - the default verdict is deny;
 //   - a matching deny rule beats every allow rule, in any order;
+//   - resources are canonicalized before any rule is consulted, so a
+//     spelling variant can never slip past a deny: filesystem paths
+//     collapse empty segments ("//"), percent-decode repeatedly, and
+//     deny rules additionally match a case/Unicode-folded form;
+//     network hosts are lower-cased, lose a trailing dot, and every
+//     inet_aton / IPv6 spelling of an address is parsed to the same
+//     numeric address before matching;
 //   - malformed resources (relative paths, ".." segments, userinfo in
-//     a host, bad ports, bad environment names) are denied before any
-//     rule is consulted, so a broad allow can never bless them;
-//   - the cloud metadata endpoints are denied unconditionally;
+//     a host, junk after an IPv6 bracket, bad ports, bad environment
+//     names) are denied before any rule is consulted, so a broad
+//     allow can never bless them;
+//   - the cloud metadata endpoints, in every spelling, are denied
+//     unconditionally;
+//   - loopback, private, link-local, and other non-public addresses
+//     (and localhost / single-label / ".local" / ".internal" names)
+//     are denied for net.connect unless a rule grants that exact
+//     host or a non-trivial CIDR range explicitly: "*" and "*.suffix"
+//     wildcards never bless a non-public destination;
 //   - resource limits (operation count, byte budgets, deadline) are
 //     checked before rules, and only allowed operations consume budget;
 //   - every check is appended to a bounded audit log, and a full log
 //     denies further checks rather than dropping records silently.
+//
+// The host must service the canonical resource (see
+// canonical_fs_path / canonical_net_host), resolve names itself, and
+// verify every resolved address with net_host_is_public (or an
+// explicit check() on the address) and then dial that pinned address:
+// a public name can still resolve to a private address, and this
+// package performs no DNS lookups of its own.
 
 /// A host operation a guest may attempt.
 @derive(Copy, Eq)
@@ -85,9 +106,12 @@ pub enum Effect {
 
 /// One allow or deny rule. Pattern syntax depends on the action kind:
 /// filesystem patterns are absolute path prefixes ("/data" matches
-/// "/data" and "/data/x", never "/database"); network patterns are
-/// "host", "host:port", "*.suffix", "*.suffix:port", or "*";
-/// environment patterns are an exact name, a "PREFIX*" prefix, or "*".
+/// "/data" and "/data/x", never "/database"; patterns are
+/// canonicalized like resources, so "/data//secrets" is the same rule
+/// as "/data/secrets"); network patterns are "host", "host:port",
+/// "*.suffix", "*.suffix:port", a CIDR range over IP literals
+/// ("10.0.0.0/8", "fd00::/8"), or "*"; environment patterns are an
+/// exact name, a "PREFIX*" prefix, or "*".
 pub struct Rule {
     pub effect: Effect
     pub action: Action
@@ -106,9 +130,11 @@ pub fn Policy.new() -> Policy {
 
 /// Add a rule. Returns false, adding nothing, when the pattern is
 /// empty or malformed for the action kind, so a policy can never
-/// carry a rule that matches by accident.
+/// carry a rule that matches by accident. An allow rule naming a
+/// cloud metadata endpoint is refused outright; a deny rule naming
+/// one is accepted (it is redundant, never harmful).
 pub fn Policy.add(mut p: Policy, effect: Effect, action: Action, pattern: str) -> bool {
-    if !valid_pattern(action, pattern) { return false }
+    if !valid_pattern(action, pattern, effect) { return false }
     p.rules.push(Rule { effect: effect, action: action, pattern: pattern.clone() })
     true
 }
@@ -230,7 +256,8 @@ pub fn Sandbox.new(policy: Policy, limits: Limits, started_ms: u64) -> Sandbox {
 /// Decide one guest request. bytes is the size the operation would
 /// move (read length, write length, payload size; 0 when not
 /// applicable) and at_ms is the host clock reading for this check.
-/// The host must service the request only when decision.allowed.
+/// The host must service the request only when decision.allowed, and
+/// must service the canonical form of the resource it checked.
 pub fn Sandbox.check(mut s: Sandbox, action: Action, resource: str, bytes: u64, at_ms: u64) -> Decision {
     let seq = s.next_seq
     s.next_seq = s.next_seq + 1
@@ -268,7 +295,8 @@ pub fn Sandbox.check(mut s: Sandbox, action: Action, resource: str, bytes: u64, 
 
 // The pure verdict, before audit bookkeeping: (allowed, reason, rule).
 fn Sandbox.evaluate(s: Sandbox, action: Action, resource: str, bytes: u64, at_ms: u64) -> (bool, str, i64) {
-    // 1. Shape validation. Malformed resources never reach the rules.
+    // 1. Shape validation on the canonical form. Malformed resources
+    //    and metadata endpoints never reach the rules.
     let shape = validate_resource(action, resource)
     if !shape.is_empty() { return (false, shape, -1) }
 
@@ -288,10 +316,18 @@ fn Sandbox.evaluate(s: Sandbox, action: Action, resource: str, bytes: u64, at_ms
     }
 
     // 3. Rules: any matching deny wins; else any matching allow;
-    //    else the default deny.
+    //    else the default deny. A net.connect to a non-public
+    //    destination additionally needs an explicit grant for that
+    //    exact host or CIDR range: wildcards never bless it. (A
+    //    net.listen on loopback/private is a local bind, not SSRF,
+    //    and follows the ordinary rules.)
     let allow_index = first_match(s.policy, Effect.Allow, action, resource)
     let deny_index = first_match(s.policy, Effect.Deny, action, resource)
     if deny_index >= 0 { return (false, "denied_by_rule", deny_index) }
+    if action == Action.NetConnect && net_resource_nonpublic(resource)
+        && !explicit_allow_match(s.policy, action, resource) {
+        return (false, "private_address", -1)
+    }
     if allow_index >= 0 { return (true, "allowed_by_rule", allow_index) }
     (false, "default_deny", -1)
 }
@@ -302,12 +338,40 @@ fn first_match(policy: Policy, effect: Effect, action: Action, resource: str) ->
         if i >= policy.rules.len() { break }
         let rule = policy.rules[i]
         if rule.effect == effect && rule.action == action
-            && pattern_matches(action, rule.pattern, resource) {
+            && pattern_matches(effect, action, rule.pattern, resource) {
             return i.to_i64()
         }
         i = i + 1
     }
     -1
+}
+
+// A matching allow rule that names this destination deliberately:
+// an exact host (any spelling) or a CIDR range narrower than /0.
+// "*" and "*.suffix" are not explicit.
+fn explicit_allow_match(policy: Policy, action: Action, resource: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= policy.rules.len() { break }
+        let rule = policy.rules[i]
+        if rule.effect == Effect.Allow && rule.action == action
+            && pattern_is_explicit_net(rule.pattern)
+            && pattern_matches(Effect.Allow, action, rule.pattern, resource) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn pattern_is_explicit_net(pattern: str) -> bool {
+    if pattern == "*" { return false }
+    if pattern.starts_with("*.") { return false }
+    if pattern.contains("/") {
+        let cidr = parse_cidr(pattern)
+        return cidr.valid && cidr.prefix > 0
+    }
+    true
 }
 
 /// Remaining operation budget; the ceiling itself when unlimited.
@@ -369,6 +433,53 @@ fn escape_field(text: str) -> str {
     buf.to_str() ?? text.clone()
 }
 
+/// The canonical form of a filesystem path: percent-decoded
+/// (repeatedly), empty segments collapsed, trailing slash dropped.
+/// None when the path is malformed (relative, traversal, backslash,
+/// Unicode separator, bad encoding). This is the path the rules
+/// judged; the host must open this path, not the guest's spelling,
+/// and must still resolve symlinks and check the resolved target.
+/// Canonicalization is not authorization: pair it with check().
+pub fn canonical_fs_path(path: str) -> Option<str> {
+    let result = canonical_path(path)
+    if !result.1.is_empty() { return .None }
+    .Some(result.0)
+}
+
+/// The canonical form of a network resource: lower-cased host with
+/// any trailing dot dropped, IP literals in standard notation
+/// (inet_aton spellings and IPv4-mapped IPv6 normalized to dotted
+/// decimal), port preserved. None when malformed or a metadata
+/// endpoint. This is the
+/// destination the rules judged; dial this, not the guest's
+/// spelling. Canonicalization is not authorization.
+pub fn canonical_net_host(resource: str) -> Option<str> {
+    let split = split_host_port(resource)
+    if !split.2.is_empty() { return .None }
+    if !split.1.is_empty() && !valid_port(split.1) { return .None }
+    let info = host_info(split.0)
+    if !info.reason.is_empty() { return .None }
+    let host = if info.kind == 6 { "[${info.canonical}]" } else { info.canonical.clone() }
+    if split.1.is_empty() { return .Some(host) }
+    .Some("${host}:${split.1}")
+}
+
+/// Whether a network resource names a public destination: a public
+/// IP literal, or a DNS name that is not localhost, single-label, or
+/// under a private suffix. Metadata endpoints and malformed
+/// resources are not public. The host resolver must apply this to
+/// every resolved address (as "1.2.3.4" / "[v6]") and dial only a
+/// pinned address that passes, or a public name resolving to a
+/// private address (DNS rebinding) defeats the hostname rules. A
+/// public-looking name alone proves nothing about its addresses.
+pub fn net_host_is_public(resource: str) -> bool {
+    let split = split_host_port(resource)
+    if !split.2.is_empty() { return false }
+    if !split.1.is_empty() && !valid_port(split.1) { return false }
+    let info = host_info(split.0)
+    info.reason.is_empty() && !info.nonpublic
+}
+
 // ---------- validation ----------
 
 // Empty string means well-formed; otherwise the deny reason.
@@ -380,17 +491,11 @@ fn validate_resource(action: Action, resource: str) -> str {
     validate_env_name(resource)
 }
 
-fn valid_pattern(action: Action, pattern: str) -> bool {
+fn valid_pattern(action: Action, pattern: str, effect: Effect) -> bool {
     if pattern.is_empty() || has_byte(pattern, 0) { return false }
     if pattern == "*" { return true }
     if is_fs(action) { return validate_path(pattern).is_empty() }
-    if is_net(action) {
-        let host = host_part(pattern)
-        let rest = if host.starts_with("*.") { host[2..host.len()].clone() } else { host.clone() }
-        if rest.is_empty() { return false }
-        return validate_host_port(pattern).is_empty()
-            || validate_host_port(rest).is_empty() && port_part(pattern).is_empty()
-    }
+    if is_net(action) { return valid_net_pattern(pattern, effect) }
     // Environment pattern: a name, or a name prefix ending in '*'.
     if pattern.ends_with("*") {
         let prefix = pattern[0..pattern.len() - 1].clone()
@@ -400,13 +505,318 @@ fn valid_pattern(action: Action, pattern: str) -> bool {
 }
 
 fn validate_path(path: str) -> str {
-    if !path.starts_with("/") { return "relative_path" }
-    if has_byte(path, 92) { return "backslash_in_path" }
-    for segment in path.split("/") {
-        if segment == ".." { return "path_traversal" }
-        if segment == "." { return "dot_segment" }
+    canonical_path(path).1
+}
+
+// Canonicalize a path, or explain why it is malformed:
+// (canonical, "") on success, ("", reason) on failure. The raw
+// spelling must already be absolute; percent-decoding is then
+// applied repeatedly so "%2e%2e", "%252e%252e", and "secrets%2fkey"
+// are judged as the traversal / separator they decode to. Empty
+// segments collapse, so "//" can never hide a denied segment from
+// the prefix match while the filesystem still resolves it.
+fn canonical_path(path: str) -> (str, str) {
+    if !path.starts_with("/") { return ("", "relative_path") }
+    // Legacy "%uXXXX" Unicode escapes (IIS-style) are decoded by
+    // some stacks into separators; refuse them rather than guess.
+    if has_percent_u_escape(path) { return ("", "encoded_path") }
+    let decoded = percent_decode_repeated(path)
+    if !decoded.1 { return ("", "encoded_path") }
+    let text = decoded.0
+    if has_byte(text, 0) { return ("", "nul_in_resource") }
+    if has_byte(text, 92) { return ("", "backslash_in_path") }
+    if !valid_utf8(text) { return ("", "bad_path_encoding") }
+    if has_unicode_separator(text) { return ("", "unicode_separator") }
+    let out = ""
+    for segment in text.split("/") {
+        if segment.is_empty() {
+            // Empty segment from "//" or a trailing slash: collapse.
+        } else {
+            let kind = segment_kind(segment)
+            if kind == "dot" { return ("", "dot_segment") }
+            if kind == "traversal" { return ("", "path_traversal") }
+            out.push("/")
+            out.push(segment)
+        }
     }
+    if out.is_empty() { return ("/", "") }
+    (out, "")
+}
+
+// Classify a path segment after stripping ";params" (some servers
+// and Windows strip them): "." and ".." spellings, including
+// trailing dot/space variants Windows normalizes away (".. ",
+// "..."), are refused rather than canonicalized into an allow.
+fn segment_kind(segment: str) -> str {
+    let base = segment_base(segment)
+    let trimmed = strip_trailing_dots_spaces(base)
+    if trimmed.is_empty() && !base.is_empty() {
+        // Segment of only dots/spaces: "." is a dot segment,
+        // anything longer is treated as traversal.
+        if base.len() == 1 { return "dot" }
+        return "traversal"
+    }
+    if base == "." { return "dot" }
+    if base == ".." { return "traversal" }
     ""
+}
+
+// Segment up to the first ';' (parameter separator some stacks
+// strip before hitting the filesystem).
+fn segment_base(segment: str) -> str {
+    let semi = find_byte(segment, 59)
+    if semi >= 0 { return segment[0..semi.to_u64()].clone() }
+    segment.clone()
+}
+
+fn strip_trailing_dots_spaces(text: str) -> str {
+    let end = text.len()
+    loop {
+        if end == 0 { break }
+        let b = text.byte(end - 1)
+        if b != 46 && b != 32 { break }
+        end = end - 1
+    }
+    text[0..end].clone()
+}
+
+// Repeated percent-decoding, bounded: (decoded, true), or
+// ("", false) when encodings nest deeper than the bound. A "%" not
+// followed by two hex digits is a literal percent and stays.
+fn percent_decode_repeated(text: str) -> (str, bool) {
+    let current = text.clone()
+    let rounds: u64 = 0
+    loop {
+        if !has_percent_escape(current) { return (current, true) }
+        if rounds >= 8 { return ("", false) }
+        let step = percent_decode_once(current)
+        if !step.1 { return ("", false) }
+        current = step.0
+        rounds = rounds + 1
+    }
+}
+
+fn has_percent_u_escape(text: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 5 >= text.len() { break }
+        let marker = text.byte(i + 1)
+        if text.byte(i) == 37 && (marker == 117 || marker == 85)
+            && hex_value(text.byte(i + 2)) >= 0
+            && hex_value(text.byte(i + 3)) >= 0
+            && hex_value(text.byte(i + 4)) >= 0
+            && hex_value(text.byte(i + 5)) >= 0 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn has_percent_escape(text: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 2 >= text.len() { break }
+        if text.byte(i) == 37
+            && hex_value(text.byte(i + 1)) >= 0
+            && hex_value(text.byte(i + 2)) >= 0 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// (decoded, true), or ("", false) when decoding produces bytes
+// that are not valid UTF-8.
+fn percent_decode_once(text: str) -> (str, bool) {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 37 && i + 2 < text.len()
+            && hex_value(text.byte(i + 1)) >= 0
+            && hex_value(text.byte(i + 2)) >= 0 {
+            let value = hex_value(text.byte(i + 1)) * 16 + hex_value(text.byte(i + 2))
+            buf.push_byte(value.to_u8())
+            i = i + 3
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    // to_str fails on invalid UTF-8; the decoded form of a
+    // non-empty path is never empty, so "" marks that failure.
+    let decoded = buf.to_str() ?? ""
+    if decoded.is_empty() && !text.is_empty() { return ("", false) }
+    (decoded, true)
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 97 + 10).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 65 + 10).to_i64() }
+    -1
+}
+
+// Strict UTF-8: no overlong forms, no surrogates, nothing past
+// U+10FFFF. Overlong encodings of "/" and "." are a classic filter
+// bypass on stacks that decode leniently.
+fn valid_utf8(text: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b < 128 {
+            i = i + 1
+        } else if b >= 194 && b <= 223 {
+            if !continuation(text, i + 1) { return false }
+            i = i + 2
+        } else if b >= 224 && b <= 239 {
+            if !continuation(text, i + 1) || !continuation(text, i + 2) { return false }
+            let b1 = text.byte(i + 1)
+            if b == 224 && b1 < 160 { return false }
+            if b == 237 && b1 > 159 { return false }
+            i = i + 3
+        } else if b >= 240 && b <= 244 {
+            if !continuation(text, i + 1) || !continuation(text, i + 2)
+                || !continuation(text, i + 3) { return false }
+            let b1 = text.byte(i + 1)
+            if b == 240 && b1 < 144 { return false }
+            if b == 244 && b1 > 143 { return false }
+            i = i + 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn continuation(text: str, i: u64) -> bool {
+    i < text.len() && text.byte(i) >= 128 && text.byte(i) <= 191
+}
+
+// Unicode look-alikes for "/" "\" and "." that some filesystems,
+// servers, or normalization layers fold into real separators:
+// fullwidth solidus/backslash/full stop, fraction/division/big
+// solidus, reverse solidus, box-drawing diagonal, one dot leader,
+// ideographic full stop. Refused outright in paths.
+fn has_unicode_separator(text: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 2 >= text.len() { break }
+        let a = text.byte(i)
+        let b = text.byte(i + 1)
+        let c = text.byte(i + 2)
+        if a == 239 && b == 188 && (c == 143 || c == 188 || c == 142) { return true }
+        if a == 226 && b == 129 && c == 132 { return true }
+        if a == 226 && b == 136 && c == 149 { return true }
+        if a == 226 && b == 167 && (c == 184 || c == 181) { return true }
+        if a == 226 && b == 149 && c == 177 { return true }
+        if a == 226 && b == 128 && c == 164 { return true }
+        if a == 227 && b == 128 && c == 130 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// The deny-side fold of a canonical path: ASCII case folded,
+// fullwidth letters/digits folded to ASCII, Latin-1 precomposed
+// letters folded to their base letter, combining marks dropped,
+// and per-segment ";params", ":stream" (Windows ADS), and trailing
+// dots/spaces stripped. Deny rules match this form as well as the
+// exact canonical form, so a case-insensitive or
+// normalization-insensitive filesystem cannot be used to walk past
+// a deny. Allow rules never match the folded form: folding can
+// only ever refuse more, never grant more.
+fn fold_path(canonical: str) -> str {
+    let out = ""
+    for segment in canonical.split("/") {
+        if !segment.is_empty() {
+            out.push("/")
+            out.push(fold_segment(segment))
+        }
+    }
+    if out.is_empty() { return "/" }
+    out
+}
+
+fn fold_segment(segment: str) -> str {
+    let base = segment_base(segment)
+    let colon = find_byte(base, 58)
+    let cut = if colon >= 0 { base[0..colon.to_u64()].clone() } else { base }
+    let trimmed = strip_trailing_dots_spaces(cut)
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= trimmed.len() { break }
+        let b = trimmed.byte(i)
+        if b >= 65 && b <= 90 {
+            buf.push_byte(b + 32)
+            i = i + 1
+        } else if b == 195 && i + 1 < trimmed.len() {
+            // Latin-1 supplement letters (U+00C0..U+00FF).
+            buf.push_str(latin1_base(trimmed.byte(i + 1)))
+            i = i + 2
+        } else if (b == 204 || b == 205) && i + 1 < trimmed.len()
+            && trimmed.byte(i + 1) >= 128 && trimmed.byte(i + 1) <= 175 {
+            // Combining diacritical mark (NFD spelling): drop it.
+            i = i + 2
+        } else if b == 239 && i + 2 < trimmed.len() && trimmed.byte(i + 1) == 188
+            && trimmed.byte(i + 2) >= 129 && trimmed.byte(i + 2) <= 154 {
+            // Fullwidth capital letter.
+            buf.push_byte(trimmed.byte(i + 2) - 129 + 97)
+            i = i + 3
+        } else if b == 239 && i + 2 < trimmed.len() && trimmed.byte(i + 1) == 189
+            && trimmed.byte(i + 2) >= 129 && trimmed.byte(i + 2) <= 154 {
+            // Fullwidth small letter.
+            buf.push_byte(trimmed.byte(i + 2) - 129 + 97)
+            i = i + 3
+        } else if b == 239 && i + 2 < trimmed.len() && trimmed.byte(i + 1) == 188
+            && trimmed.byte(i + 2) >= 144 && trimmed.byte(i + 2) <= 153 {
+            // Fullwidth digit.
+            buf.push_byte(trimmed.byte(i + 2) - 144 + 48)
+            i = i + 3
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    buf.to_str() ?? trimmed.clone()
+}
+
+// Base-letter fold for the second byte of a U+00C0..U+00FF sequence
+// (0x80..0xBF). Symbols keep a placeholder that cannot equal a
+// folded deny segment unless the deny used the same symbol.
+fn latin1_base(second: u8) -> str {
+    if second >= 128 && second <= 133 { return "a" }
+    if second == 134 { return "ae" }
+    if second == 135 { return "c" }
+    if second >= 136 && second <= 139 { return "e" }
+    if second >= 140 && second <= 143 { return "i" }
+    if second == 144 { return "d" }
+    if second == 145 { return "n" }
+    if second >= 146 && second <= 150 { return "o" }
+    if second == 152 { return "o" }
+    if second >= 153 && second <= 156 { return "u" }
+    if second == 157 { return "y" }
+    if second == 158 { return "th" }
+    if second == 159 { return "ss" }
+    if second >= 160 && second <= 165 { return "a" }
+    if second == 166 { return "ae" }
+    if second == 167 { return "c" }
+    if second >= 168 && second <= 171 { return "e" }
+    if second >= 172 && second <= 175 { return "i" }
+    if second == 176 { return "d" }
+    if second == 177 { return "n" }
+    if second >= 178 && second <= 182 { return "o" }
+    if second == 184 { return "o" }
+    if second >= 185 && second <= 188 { return "u" }
+    if second == 189 { return "y" }
+    if second == 190 { return "th" }
+    if second == 191 { return "y" }
+    "?"
 }
 
 fn validate_env_name(name: str) -> str {
@@ -425,28 +835,88 @@ fn validate_env_name(name: str) -> str {
     ""
 }
 
-// "host", "host:port", or "[v6literal]:port". Also the unconditional
-// metadata-endpoint refusal, which no allow rule can override.
+// ---------- network hosts ----------
+
+// A parsed host: kind 0 = DNS name, 4 = IPv4, 6 = IPv6 (IPv4-mapped
+// and IPv4-compatible IPv6 normalize to kind 4). reason is "" or a
+// deny reason ("bad_host" / "metadata_endpoint"). nonpublic marks
+// loopback/private/link-local/reserved addresses and
+// localhost/single-label/private-suffix names.
+struct HostInfo {
+    canonical: str
+    reason: str
+    kind: u64
+    v4: u64
+    hi: u64
+    lo: u64
+    nonpublic: bool
+}
+
+fn bad_host() -> HostInfo {
+    HostInfo { canonical: "", reason: "bad_host", kind: 0, v4: 0, hi: 0, lo: 0, nonpublic: true }
+}
+
+fn metadata_host(canonical: str, kind: u64, v4: u64, hi: u64, lo: u64) -> HostInfo {
+    HostInfo {
+        canonical: canonical.clone(),
+        reason: "metadata_endpoint",
+        kind: kind,
+        v4: v4,
+        hi: hi,
+        lo: lo,
+        nonpublic: true,
+    }
+}
+
+// Split "host", "host:port", "[v6]", "[v6]:port" into
+// (host, port, reason). Anything else -- junk after the bracket,
+// an unbracketed IPv6 literal, an empty host or port -- is
+// malformed, never reinterpreted.
+fn split_host_port(resource: str) -> (str, str, str) {
+    if resource.starts_with("[") {
+        let close = find_byte(resource, 93)
+        if close < 0 { return ("", "", "bad_host") }
+        let idx = close.to_u64()
+        let host = resource[1..idx].clone()
+        if host.is_empty() { return ("", "", "bad_host") }
+        if idx + 1 == resource.len() { return (host, "", "") }
+        if resource.byte(idx + 1) != 58 { return ("", "", "bad_host") }
+        let port = resource[idx + 2..resource.len()].clone()
+        if port.is_empty() { return ("", "", "bad_port") }
+        return (host, port, "")
+    }
+    if has_byte(resource, 91) || has_byte(resource, 93) {
+        return ("", "", "bad_host")
+    }
+    let colon = find_byte(resource, 58)
+    if colon < 0 { return (resource.clone(), "", "") }
+    let idx = colon.to_u64()
+    let rest = resource[idx + 1..resource.len()].clone()
+    if has_byte(rest, 58) { return ("", "", "bad_host") }
+    let host = resource[0..idx].clone()
+    if host.is_empty() { return ("", "", "bad_host") }
+    if rest.is_empty() { return ("", "", "bad_port") }
+    (host, rest, "")
+}
+
 fn validate_host_port(resource: str) -> str {
-    if has_byte(resource, 32) || has_byte(resource, 47) || has_byte(resource, 64) {
-        return "bad_host"
-    }
-    let host = host_part(resource)
-    let port = port_part(resource)
-    if host.is_empty() { return "bad_host" }
-    let lowered = lower(host)
-    if lowered == "169.254.169.254" || lowered == "metadata.google.internal" {
-        return "metadata_endpoint"
-    }
-    if !port.is_empty() && !valid_port(port) { return "bad_port" }
-    if port.is_empty() && resource.contains(":") && !resource.starts_with("[") {
-        return "bad_port"
-    }
-    ""
+    let split = split_host_port(resource)
+    if !split.2.is_empty() { return split.2 }
+    if !split.1.is_empty() && !valid_port(split.1) { return "bad_port" }
+    host_info(split.0).reason
+}
+
+fn net_resource_nonpublic(resource: str) -> bool {
+    let split = split_host_port(resource)
+    if !split.2.is_empty() { return true }
+    host_info(split.0).nonpublic
 }
 
 fn valid_port(port: str) -> bool {
     if port.is_empty() || port.len() > 5 { return false }
+    // No leading zeros: "0443" is read as octal by some stacks and
+    // as decimal by others, so it is refused rather than guessed.
+    if port.len() > 1 && port.byte(0) == 48 { return false }
     let value: u64 = 0
     let i: u64 = 0
     loop {
@@ -459,35 +929,664 @@ fn valid_port(port: str) -> bool {
     value >= 1 && value <= 65535
 }
 
-// Host part of "host:port" / "[v6]:port" / "*.suffix:port"; the whole
-// string when there is no port.
-fn host_part(resource: str) -> str {
-    if resource.starts_with("[") {
-        let close = find_byte(resource, 93)
-        if close >= 0 { return resource[1..close.to_u64()].clone() }
-        return resource.clone()
+fn port_value(port: str) -> u64 {
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= port.len() { break }
+        let b = port.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
     }
-    let colon = find_byte(resource, 58)
-    if colon >= 0 { return resource[0..colon.to_u64()].clone() }
-    resource.clone()
+    value
 }
 
-fn port_part(resource: str) -> str {
-    if resource.starts_with("[") {
-        let close = find_byte(resource, 93)
-        if close >= 0 {
-            let idx = close.to_u64()
-            if idx + 1 < resource.len() && resource.byte(idx + 1) == 58 {
-                return resource[idx + 2..resource.len()].clone()
-            }
-            return ""
-        }
-        return ""
+// Parse and classify a host with no port and no brackets. IPv6
+// literals arrive here with their colons; everything else is an
+// inet_aton address spelling or a DNS name.
+fn host_info(raw_host: str) -> HostInfo {
+    if raw_host.is_empty() { return bad_host() }
+    let host = lower(raw_host)
+    // One trailing dot is the DNS root and canonicalizes away, so
+    // "metadata.google.internal." and a denied "evil.example.com."
+    // cannot slip past an exact match. Two trailing dots, a leading
+    // dot, or a bare "." are malformed.
+    let name = host.clone()
+    if name.ends_with(".") {
+        if name.len() == 1 || name.ends_with("..") { return bad_host() }
+        name = name[0..name.len() - 1].clone()
     }
-    let colon = find_byte(resource, 58)
-    if colon >= 0 { return resource[colon.to_u64() + 1..resource.len()].clone() }
-    ""
+    if name.starts_with(".") { return bad_host() }
+    if has_byte(name, 58) { return ipv6_info(name) }
+    // Host characters: letters, digits, hyphen, dot. Anything else
+    // (underscore, percent-encoding, userinfo, path, whitespace,
+    // non-ASCII that should have been IDNA/punycode) is malformed.
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46
+        if !ok { return bad_host() }
+        i = i + 1
+    }
+    if name == "metadata.google.internal" || name == "metadata.google" {
+        return metadata_host(name, 0, 0, 0, 0)
+    }
+    if looks_like_ipv4(name) {
+        let parsed = parse_inet_aton(name)
+        if !parsed.0 { return bad_host() }
+        return ipv4_info(parsed.1)
+    }
+    if !valid_dns_name(name) { return bad_host() }
+    let nonpublic = is_private_name(name)
+    HostInfo {
+        canonical: name,
+        reason: "",
+        kind: 0,
+        v4: 0,
+        hi: 0,
+        lo: 0,
+        nonpublic: nonpublic,
+    }
 }
+
+// localhost and its subdomains, single-label names (which resolve
+// through search domains into the local network), and private-use
+// suffixes are non-public destinations.
+fn is_private_name(name: str) -> bool {
+    if name == "localhost" || name.ends_with(".localhost") { return true }
+    if !name.contains(".") { return true }
+    if name.ends_with(".local") || name.ends_with(".internal") { return true }
+    if name.ends_with(".intranet") || name.ends_with(".home.arpa") { return true }
+    false
+}
+
+fn valid_dns_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 { return false }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+    }
+    // A numeric final label makes the whole string an address
+    // attempt in browsers and resolvers, never a DNS name.
+    let labels = name.split(".")
+    let last = labels[labels.len() - 1]
+    if is_numeric_label(last) { return false }
+    true
+}
+
+// Every label a decimal or 0x-hex number: an inet_aton spelling
+// ("2852039166", "0xa9fea9fe", "0251.0376.0251.0376",
+// "169.254.43518", "127.1"), which must parse as an address or be
+// refused -- never fall through to DNS.
+fn looks_like_ipv4(name: str) -> bool {
+    for label in name.split(".") {
+        if !is_numeric_label(label) { return false }
+    }
+    true
+}
+
+fn is_numeric_label(label: str) -> bool {
+    if label.is_empty() { return false }
+    if label.starts_with("0x") {
+        if label.len() == 2 { return false }
+        let i: u64 = 2
+        loop {
+            if i >= label.len() { break }
+            if hex_value(label.byte(i)) < 0 { return false }
+            i = i + 1
+        }
+        return true
+    }
+    let i: u64 = 0
+    loop {
+        if i >= label.len() { break }
+        let b = label.byte(i)
+        if b < 48 || b > 57 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// inet_aton semantics: 1-4 parts, each decimal, octal (leading 0),
+// or hex (0x); the last part fills the remaining bytes. A leading
+// zero part containing 8/9 is ambiguous between octal and decimal
+// readers and is refused.
+fn parse_inet_aton(name: str) -> (bool, u64) {
+    let parts = name.split(".")
+    if parts.len() == 0 || parts.len() > 4 { return (false, 0) }
+    let values: Vec<u64> = Vec.new<u64>()
+    for part in parts {
+        let parsed = parse_aton_part(part)
+        if !parsed.0 { return (false, 0) }
+        values.push(parsed.1)
+    }
+    let n = values.len()
+    let i: u64 = 0
+    loop {
+        if i + 1 >= n { break }
+        if values[i] > 255 { return (false, 0) }
+        i = i + 1
+    }
+    let last_limit = pow2((5 - n) * 8)
+    if values[n - 1] >= last_limit { return (false, 0) }
+    let addr: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j + 1 >= n { break }
+        addr = addr * 256 + values[j]
+        j = j + 1
+    }
+    addr = addr * last_limit + values[n - 1]
+    (true, addr)
+}
+
+fn parse_aton_part(part: str) -> (bool, u64) {
+    if part.is_empty() { return (false, 0) }
+    let base: u64 = 10
+    let digits = part.clone()
+    if part.starts_with("0x") {
+        base = 16
+        digits = part[2..part.len()].clone()
+        if digits.is_empty() { return (false, 0) }
+    } else if part.len() > 1 && part.byte(0) == 48 {
+        base = 8
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= digits.len() { break }
+        let digit = hex_value(digits.byte(i))
+        if digit < 0 || digit.to_u64() >= base { return (false, 0) }
+        value = value * base + digit.to_u64()
+        if value > 4294967295 { return (false, 0) }
+        i = i + 1
+    }
+    (true, value)
+}
+
+fn ipv4_info(addr: u64) -> HostInfo {
+    let canonical = dotted(addr)
+    if is_metadata_ipv4(addr) {
+        return metadata_host(canonical, 4, addr, 0, 0)
+    }
+    HostInfo {
+        canonical: canonical,
+        reason: "",
+        kind: 4,
+        v4: addr,
+        hi: 0,
+        lo: 0,
+        nonpublic: !is_public_ipv4(addr),
+    }
+}
+
+fn dotted(addr: u64) -> str {
+    let a = addr / 16777216
+    let b = addr / 65536 % 256
+    let c = addr / 256 % 256
+    let d = addr % 256
+    "${a}.${b}.${c}.${d}"
+}
+
+fn is_metadata_ipv4(addr: u64) -> bool {
+    // 169.254.169.254 (AWS/Azure/GCP/OpenStack), 169.254.170.2
+    // (ECS task metadata), 100.100.100.200 (Alibaba Cloud).
+    addr == 2852039166 || addr == 2852039170 || addr == 1684301000
+}
+
+// Public unicast only: loopback, private, CGNAT, link-local,
+// documentation, benchmarking, multicast, and reserved space are
+// all non-public destinations for a guest connect.
+fn is_public_ipv4(addr: u64) -> bool {
+    let a = addr / 16777216
+    let b = addr / 65536 % 256
+    let c = addr / 256 % 256
+    if a == 0 { return false }
+    if a == 10 { return false }
+    if a == 100 && b >= 64 && b <= 127 { return false }
+    if a == 127 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 172 && b >= 16 && b <= 31 { return false }
+    if a == 192 && b == 0 && (c == 0 || c == 2) { return false }
+    if a == 192 && b == 88 && c == 99 { return false }
+    if a == 192 && b == 168 { return false }
+    if a == 198 && (b == 18 || b == 19) { return false }
+    if a == 198 && b == 51 && c == 100 { return false }
+    if a == 203 && b == 0 && c == 113 { return false }
+    if a >= 224 { return false }
+    true
+}
+
+// Parse an IPv6 literal (no brackets, no zone id: "%" never reaches
+// here because the character check in host_info runs only on the
+// non-colon path, so reject it explicitly).
+fn ipv6_info(name: str) -> HostInfo {
+    if has_byte(name, 37) { return bad_host() }
+    let parsed = parse_ipv6(name)
+    if !parsed.0 { return bad_host() }
+    let hi = parsed.1
+    let lo = parsed.2
+    // fd00:ec2::254, the AWS IPv6 metadata endpoint.
+    if hi == 18230587517982212096 && lo == 596 {
+        return metadata_host(ipv6_canonical(hi, lo), 6, 0, hi, lo)
+    }
+    // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d
+    // normalize to the embedded IPv4 address, classification and
+    // rule matching included.
+    if hi == 0 && lo / 4294967296 == 65535 {
+        return ipv4_info(lo % 4294967296)
+    }
+    if hi == 0 && lo / 4294967296 == 0 && lo > 1 {
+        return ipv4_info(lo)
+    }
+    // NAT64 and 6to4 embed an IPv4 destination; an embedded
+    // metadata address is a metadata endpoint, not merely private.
+    let g0 = hi / 281474976710656
+    let g1 = hi / 4294967296 % 65536
+    if g0 == 100 && g1 == 65435 && is_metadata_ipv4(lo % 4294967296) {
+        return metadata_host(ipv6_canonical(hi, lo), 6, 0, hi, lo)
+    }
+    if g0 == 8194 && is_metadata_ipv4(hi / 65536 % 4294967296) {
+        return metadata_host(ipv6_canonical(hi, lo), 6, 0, hi, lo)
+    }
+    let nonpublic = !is_public_ipv6(hi, lo)
+    HostInfo {
+        canonical: ipv6_canonical(hi, lo),
+        reason: "",
+        kind: 6,
+        v4: 0,
+        hi: hi,
+        lo: lo,
+        nonpublic: nonpublic,
+    }
+}
+
+fn is_public_ipv6(hi: u64, lo: u64) -> bool {
+    let g0 = hi / 281474976710656
+    let g1 = hi / 4294967296 % 65536
+    if hi == 0 && lo <= 1 { return false }
+    // fe80::/10 link-local and fec0::/10 site-local (deprecated).
+    if g0 >= 65152 && g0 <= 65279 { return false }
+    // fc00::/7 unique-local.
+    if g0 >= 64512 && g0 <= 65023 { return false }
+    // ff00::/8 multicast.
+    if g0 >= 65280 { return false }
+    // 2001:db8::/32 documentation, 2001:2::/48 benchmarking,
+    // 2001::/32 Teredo, 2001:20::/28 ORCHID.
+    if g0 == 8193 && g1 == 3512 { return false }
+    if g0 == 8193 && g1 == 2 { return false }
+    if g0 == 8193 && g1 == 0 { return false }
+    if g0 == 8193 && g1 >= 32 && g1 <= 47 { return false }
+    // 2002::/16 6to4 (embedded IPv4 may be private).
+    if g0 == 8194 { return false }
+    // 64:ff9b::/96 and 64:ff9b:1::/48 NAT64 (embedded IPv4).
+    if g0 == 100 && g1 == 65435 { return false }
+    // 100::/64 discard-only.
+    if g0 == 256 { return false }
+    true
+}
+
+// (valid, hi, lo): "::" compression at most once, 1-4 hex digits
+// per group, an embedded dotted IPv4 only as the final 32 bits.
+fn parse_ipv6(name: str) -> (bool, u64, u64) {
+    if name.contains(":::") { return (false, 0, 0) }
+    let double = find_double_colon(name)
+    let left_text = name.clone()
+    let right_text = ""
+    let compressed = false
+    if double >= 0 {
+        let idx = double.to_u64()
+        let rest = name[idx + 2..name.len()].clone()
+        if rest.contains("::") { return (false, 0, 0) }
+        left_text = name[0..idx].clone()
+        right_text = rest
+        compressed = true
+    }
+    let left = parse_ipv6_side(left_text, !compressed)
+    if !left.0 { return (false, 0, 0) }
+    let right_groups: Vec<u64> = Vec.new<u64>()
+    if compressed {
+        let right = parse_ipv6_side(right_text, true)
+        if !right.0 { return (false, 0, 0) }
+        right_groups = right.1
+    }
+    let explicit = left.1.len() + right_groups.len()
+    if compressed {
+        if explicit > 7 { return (false, 0, 0) }
+    } else if explicit != 8 {
+        return (false, 0, 0)
+    }
+    let groups: Vec<u64> = Vec.new<u64>()
+    for group in left.1 { groups.push(group) }
+    let zeros = 8 - explicit
+    let i: u64 = 0
+    loop {
+        if i >= zeros { break }
+        groups.push(0)
+        i = i + 1
+    }
+    for group in right_groups { groups.push(group) }
+    let hi = ((groups[0] * 65536 + groups[1]) * 65536 + groups[2]) * 65536 + groups[3]
+    let lo = ((groups[4] * 65536 + groups[5]) * 65536 + groups[6]) * 65536 + groups[7]
+    (true, hi, lo)
+}
+
+// One side of an IPv6 literal: colon-separated hex groups, with an
+// embedded IPv4 (strict dotted decimal, counting as two groups)
+// allowed only when allow_ipv4_tail and only in last position.
+fn parse_ipv6_side(text: str, allow_ipv4_tail: bool) -> (bool, Vec<u64>) {
+    let groups: Vec<u64> = Vec.new<u64>()
+    if text.is_empty() { return (true, groups) }
+    let parts = text.split(":")
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        let part = parts[i]
+        if part.is_empty() { return (false, groups) }
+        if part.contains(".") {
+            if !allow_ipv4_tail || i + 1 != parts.len() { return (false, groups) }
+            let parsed = parse_dotted_decimal(part)
+            if !parsed.0 { return (false, groups) }
+            groups.push(parsed.1 / 65536)
+            groups.push(parsed.1 % 65536)
+        } else {
+            if part.len() > 4 { return (false, groups) }
+            let value: u64 = 0
+            let j: u64 = 0
+            loop {
+                if j >= part.len() { break }
+                let digit = hex_value(part.byte(j))
+                if digit < 0 { return (false, groups) }
+                value = value * 16 + digit.to_u64()
+                j = j + 1
+            }
+            groups.push(value)
+        }
+        i = i + 1
+    }
+    (true, groups)
+}
+
+// Strict dotted decimal: four parts, no leading zeros. Used for
+// IPv6-embedded IPv4 and CIDR network addresses, where inet_aton
+// spellings would only invite confusion.
+fn parse_dotted_decimal(text: str) -> (bool, u64) {
+    let parts = text.split(".")
+    if parts.len() != 4 { return (false, 0) }
+    let addr: u64 = 0
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return (false, 0) }
+        if part.len() > 1 && part.byte(0) == 48 { return (false, 0) }
+        let value: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            let b = part.byte(i)
+            if b < 48 || b > 57 { return (false, 0) }
+            value = value * 10 + (b - 48).to_u64()
+            i = i + 1
+        }
+        if value > 255 { return (false, 0) }
+        addr = addr * 256 + value
+    }
+    (true, addr)
+}
+
+fn find_double_colon(text: str) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i + 1 >= text.len() { break }
+        if text.byte(i) == 58 && text.byte(i + 1) == 58 { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+fn ipv6_canonical(hi: u64, lo: u64) -> str {
+    let g0 = hi / 281474976710656
+    let g1 = hi / 4294967296 % 65536
+    let g2 = hi / 65536 % 65536
+    let g3 = hi % 65536
+    let g4 = lo / 281474976710656
+    let g5 = lo / 4294967296 % 65536
+    let g6 = lo / 65536 % 65536
+    let g7 = lo % 65536
+    "${hex_group(g0)}:${hex_group(g1)}:${hex_group(g2)}:${hex_group(g3)}:${hex_group(g4)}:${hex_group(g5)}:${hex_group(g6)}:${hex_group(g7)}"
+}
+
+fn hex_group(value: u64) -> str {
+    if value == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let reversed = ""
+    let remaining = value
+    loop {
+        if remaining == 0 { break }
+        let digit = remaining % 16
+        reversed.push(digits[digit..digit + 1])
+        remaining = remaining / 16
+    }
+    let out = ""
+    let i = reversed.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        out.push(reversed[i..i + 1])
+    }
+    out
+}
+
+fn pow2(exponent: u64) -> u64 {
+    let value: u64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= exponent { break }
+        value = value * 2
+        i = i + 1
+    }
+    value
+}
+
+// ---------- CIDR patterns ----------
+
+struct CidrInfo {
+    valid: bool
+    kind: u64
+    v4: u64
+    hi: u64
+    lo: u64
+    prefix: u64
+}
+
+fn invalid_cidr() -> CidrInfo {
+    CidrInfo { valid: false, kind: 0, v4: 0, hi: 0, lo: 0, prefix: 0 }
+}
+
+// "10.0.0.0/8" / "fd00::/8": an IP literal network address (host
+// bits must be zero) and a prefix length. No port pin on CIDR
+// patterns; a port-specific grant uses an exact host rule.
+fn parse_cidr(pattern: str) -> CidrInfo {
+    let slash = find_byte(pattern, 47)
+    if slash < 0 { return invalid_cidr() }
+    let idx = slash.to_u64()
+    let address = pattern[0..idx].clone()
+    let prefix_text = pattern[idx + 1..pattern.len()].clone()
+    if address.is_empty() || prefix_text.is_empty() { return invalid_cidr() }
+    if prefix_text.len() > 3 { return invalid_cidr() }
+    if prefix_text.len() > 1 && prefix_text.byte(0) == 48 { return invalid_cidr() }
+    let prefix: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= prefix_text.len() { break }
+        let b = prefix_text.byte(i)
+        if b < 48 || b > 57 { return invalid_cidr() }
+        prefix = prefix * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    if address.contains(":") {
+        if prefix > 128 { return invalid_cidr() }
+        let parsed = parse_ipv6(lower(address))
+        if !parsed.0 { return invalid_cidr() }
+        if !cidr_host_bits_zero6(parsed.1, parsed.2, prefix) { return invalid_cidr() }
+        return CidrInfo {
+            valid: true,
+            kind: 6,
+            v4: 0,
+            hi: parsed.1,
+            lo: parsed.2,
+            prefix: prefix,
+        }
+    }
+    if prefix > 32 { return invalid_cidr() }
+    let parsed = parse_dotted_decimal(address)
+    if !parsed.0 { return invalid_cidr() }
+    if prefix < 32 && parsed.1 % pow2(32 - prefix) != 0 { return invalid_cidr() }
+    CidrInfo { valid: true, kind: 4, v4: parsed.1, hi: 0, lo: 0, prefix: prefix }
+}
+
+fn cidr_host_bits_zero6(hi: u64, lo: u64, prefix: u64) -> bool {
+    if prefix == 0 { return hi == 0 && lo == 0 }
+    if prefix < 64 {
+        return hi % pow2(64 - prefix) == 0 && lo == 0
+    }
+    if prefix == 64 { return lo == 0 }
+    if prefix == 128 { return true }
+    lo % pow2(128 - prefix) == 0
+}
+
+fn cidr_matches(cidr: CidrInfo, info: HostInfo) -> bool {
+    if info.kind != cidr.kind { return false }
+    if cidr.kind == 4 {
+        if cidr.prefix == 0 { return true }
+        let divisor = pow2(32 - cidr.prefix)
+        return info.v4 / divisor == cidr.v4 / divisor
+    }
+    if cidr.prefix == 0 { return true }
+    if cidr.prefix < 64 {
+        let divisor = pow2(64 - cidr.prefix)
+        return info.hi / divisor == cidr.hi / divisor
+    }
+    if info.hi != cidr.hi { return false }
+    if cidr.prefix == 64 { return true }
+    if cidr.prefix == 128 { return info.lo == cidr.lo }
+    let divisor = pow2(128 - cidr.prefix)
+    info.lo / divisor == cidr.lo / divisor
+}
+
+// ---------- pattern validation and matching ----------
+
+fn valid_net_pattern(pattern: str, effect: Effect) -> bool {
+    if pattern.contains("/") {
+        let cidr = parse_cidr(pattern)
+        if !cidr.valid { return false }
+        // An allow for exactly a metadata address is refused at
+        // build time; broader ranges stay valid because the
+        // metadata check in validate_host_port still refuses the
+        // endpoint itself at check time.
+        if effect == Effect.Allow && cidr_is_metadata(cidr) { return false }
+        return true
+    }
+    let split = split_host_port(pattern)
+    if !split.2.is_empty() { return false }
+    if !split.1.is_empty() && !valid_port(split.1) { return false }
+    let host = split.0
+    if host.starts_with("*.") {
+        let suffix = lower(host[2..host.len()].clone())
+        // "*.example.com" shape only: a real DNS suffix with at
+        // least one dot, never an address or a private name.
+        if !suffix.contains(".") { return false }
+        if looks_like_ipv4(suffix) { return false }
+        return valid_dns_name(suffix)
+    }
+    if has_byte(host, 42) { return false }
+    let info = host_info(host)
+    if info.reason == "metadata_endpoint" {
+        return effect == Effect.Deny
+    }
+    info.reason.is_empty()
+}
+
+fn cidr_is_metadata(cidr: CidrInfo) -> bool {
+    if cidr.kind == 4 {
+        return cidr.prefix == 32 && is_metadata_ipv4(cidr.v4)
+    }
+    cidr.prefix == 128 && cidr.hi == 18230587517982212096 && cidr.lo == 596
+}
+
+fn pattern_matches(effect: Effect, action: Action, pattern: str, resource: str) -> bool {
+    if pattern == "*" { return true }
+    if is_fs(action) { return fs_matches(effect, pattern, resource) }
+    if is_net(action) { return net_matches(pattern, resource) }
+    env_matches(pattern, resource)
+}
+
+// Both sides canonicalize first, so "//", percent-encoding, and
+// trailing slashes in either the rule or the request cannot change
+// the verdict. Deny rules also match the folded form (case and
+// Unicode variants); allow rules match only the exact canonical
+// form.
+fn fs_matches(effect: Effect, pattern: str, path: str) -> bool {
+    let canon_pattern = canonical_path(pattern)
+    if !canon_pattern.1.is_empty() { return false }
+    let canon_path = canonical_path(path)
+    if !canon_path.1.is_empty() { return false }
+    if path_prefix_matches(canon_pattern.0, canon_path.0) { return true }
+    if effect == Effect.Deny {
+        return path_prefix_matches(fold_path(canon_pattern.0), fold_path(canon_path.0))
+    }
+    false
+}
+
+fn path_prefix_matches(prefix: str, path: str) -> bool {
+    if prefix == "/" { return true }
+    if path == prefix { return true }
+    path.starts_with("${prefix}/")
+}
+
+fn net_matches(pattern: str, resource: str) -> bool {
+    let resource_split = split_host_port(resource)
+    if !resource_split.2.is_empty() { return false }
+    let resource_info = host_info(resource_split.0)
+    if pattern.contains("/") {
+        let cidr = parse_cidr(pattern)
+        if !cidr.valid { return false }
+        return cidr_matches(cidr, resource_info)
+    }
+    let pattern_split = split_host_port(pattern)
+    if !pattern_split.2.is_empty() { return false }
+    if !pattern_split.1.is_empty() {
+        if resource_split.1.is_empty() { return false }
+        if port_value(pattern_split.1) != port_value(resource_split.1) { return false }
+    }
+    let pattern_host = pattern_split.0
+    if pattern_host.starts_with("*.") {
+        let suffix = lower(pattern_host[2..pattern_host.len()].clone())
+        if resource_info.kind != 0 { return false }
+        // "*.example.com" matches "api.example.com" and deeper, but
+        // never the apex "example.com" itself. The resource host is
+        // already canonical (lower-case, no trailing dot).
+        return resource_info.canonical.len() > suffix.len() + 1
+            && resource_info.canonical.ends_with(".${suffix}")
+    }
+    let pattern_info = host_info(pattern_host)
+    if pattern_info.kind != resource_info.kind { return false }
+    if pattern_info.kind == 4 { return pattern_info.v4 == resource_info.v4 }
+    if pattern_info.kind == 6 {
+        return pattern_info.hi == resource_info.hi && pattern_info.lo == resource_info.lo
+    }
+    pattern_info.canonical == resource_info.canonical
+}
+
+fn env_matches(pattern: str, name: str) -> bool {
+    if pattern.ends_with("*") {
+        let prefix = pattern[0..pattern.len() - 1].clone()
+        return name.starts_with(prefix)
+    }
+    pattern == name
+}
+
+// ---------- byte helpers ----------
 
 fn find_byte(text: str, needle: u8) -> i64 {
     let i: u64 = 0
@@ -519,54 +1618,4 @@ fn lower(text: str) -> str {
         i = i + 1
     }
     buf.to_str() ?? text.clone()
-}
-
-// ---------- matching ----------
-
-fn pattern_matches(action: Action, pattern: str, resource: str) -> bool {
-    if pattern == "*" { return true }
-    if is_fs(action) { return fs_matches(pattern, resource) }
-    if is_net(action) { return net_matches(pattern, resource) }
-    env_matches(pattern, resource)
-}
-
-fn fs_matches(pattern: str, path: str) -> bool {
-    let prefix = strip_trailing_slash(pattern)
-    if prefix == "/" { return path.starts_with("/") }
-    if path == prefix { return true }
-    path.starts_with("${prefix}/")
-}
-
-fn strip_trailing_slash(path: str) -> str {
-    let end = path.len()
-    loop {
-        if end <= 1 { break }
-        if path.byte(end - 1) != 47 { break }
-        end = end - 1
-    }
-    path[0..end].clone()
-}
-
-fn net_matches(pattern: str, resource: str) -> bool {
-    let pattern_port = port_part(pattern)
-    if !pattern_port.is_empty() && pattern_port != port_part(resource) {
-        return false
-    }
-    let pattern_host = lower(host_part(pattern))
-    let host = lower(host_part(resource))
-    if pattern_host.starts_with("*.") {
-        let suffix = pattern_host[1..pattern_host.len()].clone()
-        // "*.example.com" matches "api.example.com" and deeper, but
-        // never the apex "example.com" itself.
-        return host.len() > suffix.len() && host.ends_with(suffix)
-    }
-    pattern_host == host
-}
-
-fn env_matches(pattern: str, name: str) -> bool {
-    if pattern.ends_with("*") {
-        let prefix = pattern[0..pattern.len() - 1].clone()
-        return name.starts_with(prefix)
-    }
-    pattern == name
 }
