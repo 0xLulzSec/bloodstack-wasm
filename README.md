@@ -1,7 +1,8 @@
 # bloodstack-wasm
 
-A capability-based sandbox policy engine for WebAssembly guests,
-written in pure Blood. A host that runs untrusted guest code asks this
+A capability-based sandbox policy engine and host runtime for
+WebAssembly guests, written in pure Blood. A host that runs
+untrusted guest code asks this
 package before servicing every host call the guest attempts — read a
 path, write a path, connect to a host, read an environment variable —
 and services the call only on an allow verdict.
@@ -207,6 +208,18 @@ a bounded audit log.
   session, budgets, and fuel, so revoking or exhausting one copy
   does not touch the other. There is no accept/stdin/socket-read
   action; a listen grant authorizes the bind only.
+- **Host runtime.** `runtime.blood` executes guest modules itself:
+  a fail-closed interpreter for the core integer subset (i32/i64,
+  direct calls, one memory, globals, active data, the full
+  i32/i64 numeric/control/memory instruction set) with zero
+  imports, operand typing validated before execution, fuel charged
+  per instruction and persistent per instance, a required declared
+  memory maximum inside the caller cap, bounded growth, and
+  operand-stack/call-depth caps. Every trap discards the instance.
+  Imports, tables, floats, reference types, a start section, and
+  unknown opcodes are refused at instantiation, never
+  approximated; `RuntimeLimits` has no unlimited form. See
+  "Running a guest" below.
 - **Guest ABI probe.** Two integer exports, `sandbox_abi_version`
   (3; code 8 is the host-only `audit.event` vocabulary word, never
   a guest service action) and
@@ -224,7 +237,7 @@ a bounded audit log.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+Local development version 0.2.0, so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_wasm", source: .Path { path: "../bloodstack-wasm" }, caps: [], allow_ffi: true }
@@ -238,7 +251,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-wasm"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -339,14 +352,48 @@ constructors loop forever or whose memory grows without bound
 cannot hang or OOM the host. Node has no fuel metering; a
 production host should use a runtime with fuel/epoch interruption.
 
+## Running a guest
+
+```blood
+let inst = wasm_instantiate(module_bytes, RuntimeLimits.default())
+if inst.is_valid() {
+    let result = inst.call_export("add", [wasm_i32(40), wasm_i32(2)])
+    // result.ok(), result.values()[0].as_i32() == 42
+}
+```
+
+`module_bytes` is the raw binary module as `Vec<u64>`, one byte per
+element. `RuntimeLimits.default()` allows 1,000,000 instructions
+of fuel, a 1 MiB module, 16 memory pages, 1024 operand-stack
+slots, and 64 nested calls; `with_*` builders narrow or widen
+within hard ceilings (16 MiB module, 256 pages, 4096 stack slots,
+256 call depth). Zero or over-ceiling fields refuse instantiation:
+there is no unlimited form. Fuel persists across calls on one
+instance, `memory.grow` past the declared maximum or the cap (or
+without fuel to pay for the pages) returns -1, and any trap —
+fuel exhaustion, out-of-bounds memory, divide by zero, integer
+overflow, `unreachable`, call-depth overflow — discards the
+instance permanently. The guest has zero imports, so it can reach
+no filesystem, socket, environment, or stdio at all; a guest that
+needs host services runs on a full runtime behind the `HostShim`,
+whose checks then govern every import.
+
 ## Limits of this package
 
-- Decisions only. Servicing an allowed call — opening the file,
-  dialing the socket, reading the variable — is the host runtime's
-  job, and it must service `decision.canonical`, not a re-spelling.
-  The reference `HostShim` makes the check-then-service discipline
-  executable, but it performs no I/O itself: the runtime supplies
-  the symlink-resolved path and the resolver's addresses.
+- The interpreter covers the core integer subset only: no imports,
+  tables/`call_indirect`, floats, vectors, reference types, shared
+  or 64-bit memory, passive data, block parameters, or a start
+  section. Such modules are refused at instantiation
+  (`imports_refused`, `tables_refused`, `start_section_refused`,
+  `unsupported_opcode`, ...), never run half-supported; use a full
+  runtime (Wasmtime/Wasmer) behind the `HostShim` for them.
+- Decisions only for host services. Servicing an allowed call —
+  opening the file, dialing the socket, reading the variable — is
+  the servicing runtime's job, and it must service
+  `decision.canonical`, not a re-spelling. The reference
+  `HostShim` makes the check-then-service discipline executable,
+  but it performs no I/O itself: the runtime supplies the
+  symlink-resolved path and the resolver's addresses.
 - Symlinks and DNS are judged on what the host presents:
   `check_resolved_path` requires both the requested and resolved
   paths to be allowed, and `check_resolved_connect` judges every
@@ -364,9 +411,11 @@ production host should use a runtime with fuel/epoch interruption.
   package performs no DNS lookups and no filesystem access.
 - Byte counts are declared per check; the shim charges per chunk,
   but a runtime that under-declares chunk sizes defeats the budget.
-- Fuel/memory ceilings in the shim are charged by the runtime per
-  epoch/growth; pair them with the runtime's own execution limits
-  (epoch interruption, memory ceilings, wall-clock kill).
+- Fuel/memory ceilings in the shim are charged by an external
+  runtime per epoch/growth; pair them with that runtime's own
+  execution limits (epoch interruption, memory ceilings,
+  wall-clock kill). The built-in interpreter needs no such pairing:
+  it charges fuel per instruction and bounds memory itself.
 
 ## License
 

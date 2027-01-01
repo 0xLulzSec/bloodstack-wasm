@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+- Host runtime: `runtime.blood` is a fail-closed WebAssembly
+  interpreter for the core integer subset (i32/i64 types, direct
+  calls, one memory with a required declared maximum, globals,
+  active data, full i32/i64 numeric/control/memory instruction
+  set), so executing a guest no longer depends on an external
+  runtime supplying fuel/memory bounds. Zero imports, operand
+  typing validated before execution, fuel charged per instruction
+  and persistent per instance, memory growth bounded by the
+  declared maximum and the caller cap, stack/call-depth caps, and
+  every trap discards the instance. Imports, tables, floats,
+  reference types, a start section, and unknown opcodes/sections
+  are refused at instantiation, never approximated. There is no
+  unlimited `RuntimeLimits` form.
+
 - QC round 2 hardening: legacy `%uXXXX` escapes produced by
   percent-decoding itself (`%25u002f`, `%25%75002f`) are refused
   like the literal spelling, in resources and patterns alike.
@@ -17,6 +31,12 @@
   Breaking: `allow_*("*")` now returns false and adds no rule;
   paths whose percent-decoding yields a `%uXXXX` escape are
   refused as `encoded_path`.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
 
 ## [0.1.0] - 2027-01-01
 

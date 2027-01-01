@@ -1,0 +1,1611 @@
+namespace bloodstack_wasm
+
+// Host runtime: a fail-closed WebAssembly interpreter for the core
+// integer subset, in pure Blood.
+//
+// This is the execution half the policy engine always assumed a host
+// runtime would supply. It parses and validates a binary module,
+// instantiates it with zero imports, and executes exported functions
+// under hard fuel, memory, operand-stack, and call-depth bounds.
+// Anything outside the supported subset is refused at instantiation
+// (never silently approximated), and every trap discards the
+// instance: a trapped, fuel-exhausted, or out-of-bounds guest is
+// never resumed or reused.
+//
+// Supported subset (MVP core, integer only):
+//   - sections: type, function, memory (at most one, declared maximum
+//     required), global (i32/i64, const initializer), export,
+//     code, data (active, memory 0), custom (skipped);
+//   - types over i32/i64 only; block types empty/i32/i64;
+//   - control: unreachable, nop, block, loop, if/else, br, br_if,
+//     br_table, return, call (direct only);
+//   - parametric: drop, select; variable: local/global get/set/tee;
+//   - memory: all i32/i64 loads/stores, memory.size, memory.grow;
+//   - numeric: i32/i64 const, comparisons, arithmetic, bitwise,
+//     shifts/rotates, clz/ctz/popcnt, wrap/extend conversions.
+// Refused fail-closed: imports of any kind, tables/elements,
+// call_indirect, a start section, floats, vectors, reference types,
+// shared or 64-bit memory, passive/declared data, multi-memory,
+// typed select, block parameters/multi-result blocks, and every
+// unknown opcode or section. A module needing those must run on a
+// full runtime (Wasmtime/Wasmer) behind the HostShim; it will not
+// run here half-supported.
+//
+// Bounds are not optional: RuntimeLimits has no unlimited form.
+// Zero or over-hard-cap fields refuse instantiation. Fuel is charged
+// one unit per executed instruction (memory.grow additionally
+// charges per page, failing as -1 when fuel cannot pay), persists
+// across calls on one instance, and exhaustion traps and discards.
+// Declared memory maximum must exist and fit the page cap, initial
+// memory must fit, growth past the declared maximum or the cap
+// returns -1, and every load/store is bounds-checked with checked
+// effective-address arithmetic.
+
+/// Hard ceilings that apply no matter what RuntimeLimits asks for.
+pub fn runtime_max_module_bytes() -> u64 { 16777216 }
+pub fn runtime_max_memory_pages() -> u64 { 256 }
+pub fn runtime_max_stack() -> u64 { 4096 }
+pub fn runtime_max_call_depth() -> u64 { 256 }
+
+/// Execution bounds for one instance. Every field must be positive
+/// and within the hard ceilings above; there is deliberately no
+/// unlimited constructor.
+pub struct RuntimeLimits {
+    priv fuel: u64
+    priv max_module_bytes: u64
+    priv max_memory_pages: u64
+    priv max_stack: u64
+    priv max_call_depth: u64
+}
+
+/// 1,000,000 instructions, 1 MiB module, 16 memory pages (1 MiB),
+/// 1024 operand-stack slots, 64 nested calls.
+pub fn RuntimeLimits.default() -> RuntimeLimits {
+    RuntimeLimits {
+        fuel: 1000000,
+        max_module_bytes: 1048576,
+        max_memory_pages: 16,
+        max_stack: 1024,
+        max_call_depth: 64,
+    }
+}
+
+pub fn RuntimeLimits.with_fuel(l: RuntimeLimits, fuel: u64) -> RuntimeLimits {
+    RuntimeLimits { fuel: fuel, max_module_bytes: l.max_module_bytes, max_memory_pages: l.max_memory_pages, max_stack: l.max_stack, max_call_depth: l.max_call_depth }
+}
+pub fn RuntimeLimits.with_max_module_bytes(l: RuntimeLimits, n: u64) -> RuntimeLimits {
+    RuntimeLimits { fuel: l.fuel, max_module_bytes: n, max_memory_pages: l.max_memory_pages, max_stack: l.max_stack, max_call_depth: l.max_call_depth }
+}
+pub fn RuntimeLimits.with_max_memory_pages(l: RuntimeLimits, n: u64) -> RuntimeLimits {
+    RuntimeLimits { fuel: l.fuel, max_module_bytes: l.max_module_bytes, max_memory_pages: n, max_stack: l.max_stack, max_call_depth: l.max_call_depth }
+}
+pub fn RuntimeLimits.with_max_stack(l: RuntimeLimits, n: u64) -> RuntimeLimits {
+    RuntimeLimits { fuel: l.fuel, max_module_bytes: l.max_module_bytes, max_memory_pages: l.max_memory_pages, max_stack: n, max_call_depth: l.max_call_depth }
+}
+pub fn RuntimeLimits.with_max_call_depth(l: RuntimeLimits, n: u64) -> RuntimeLimits {
+    RuntimeLimits { fuel: l.fuel, max_module_bytes: l.max_module_bytes, max_memory_pages: l.max_memory_pages, max_stack: l.max_stack, max_call_depth: n }
+}
+pub fn RuntimeLimits.fuel(l: RuntimeLimits) -> u64 { l.fuel }
+pub fn RuntimeLimits.max_module_bytes(l: RuntimeLimits) -> u64 { l.max_module_bytes }
+pub fn RuntimeLimits.max_memory_pages(l: RuntimeLimits) -> u64 { l.max_memory_pages }
+pub fn RuntimeLimits.max_stack(l: RuntimeLimits) -> u64 { l.max_stack }
+pub fn RuntimeLimits.max_call_depth(l: RuntimeLimits) -> u64 { l.max_call_depth }
+
+fn runtime_limits_valid(l: RuntimeLimits) -> bool {
+    l.fuel > 0
+        && l.max_module_bytes > 0 && l.max_module_bytes <= runtime_max_module_bytes()
+        && l.max_memory_pages > 0 && l.max_memory_pages <= runtime_max_memory_pages()
+        && l.max_stack > 0 && l.max_stack <= runtime_max_stack()
+        && l.max_call_depth > 0 && l.max_call_depth <= runtime_max_call_depth()
+}
+
+/// One i32/i64 value crossing the host boundary. kind is 32 or 64;
+/// bits holds the raw two's-complement pattern (masked for i32).
+pub struct WasmValue {
+    priv kind: u64
+    priv bits: u64
+}
+
+pub fn wasm_i32(bits: u64) -> WasmValue { WasmValue { kind: 32, bits: bits & 4294967295 } }
+pub fn wasm_i64(bits: u64) -> WasmValue { WasmValue { kind: 64, bits: bits } }
+pub fn WasmValue.kind(v: WasmValue) -> u64 { v.kind }
+pub fn WasmValue.bits(v: WasmValue) -> u64 { v.bits }
+
+/// Signed reading of an i32 value, sign-extended to i64.
+pub fn WasmValue.as_i32(v: WasmValue) -> i64 { rt_sign_extend(v.bits & 4294967295, 32) }
+
+/// Signed reading of an i64 value.
+pub fn WasmValue.as_i64(v: WasmValue) -> i64 { rt_bits_to_i64(v.bits) }
+
+/// Outcome of instantiation or a call. On failure ok is false,
+/// reason is a stable machine-readable string, and values is empty:
+/// a failed call returns nothing serviceable.
+pub struct RuntimeResult {
+    priv ok: bool
+    priv reason: str
+    priv values: Vec<WasmValue>
+}
+
+pub fn RuntimeResult.ok(r: RuntimeResult) -> bool { r.ok }
+pub fn RuntimeResult.reason(r: RuntimeResult) -> str { r.reason.clone() }
+pub fn RuntimeResult.values(r: RuntimeResult) -> Vec<WasmValue> { r.values.clone() }
+
+fn rt_ok(values: Vec<WasmValue>) -> RuntimeResult {
+    RuntimeResult { ok: true, reason: "ok", values: values.clone() }
+}
+fn rt_fail(reason: str) -> RuntimeResult {
+    RuntimeResult { ok: false, reason: reason.clone(), values: Vec.new<WasmValue>() }
+}
+
+// ---- internal module representation ----
+
+struct RtFuncType {
+    priv params: Vec<u64>
+    priv results: Vec<u64>
+}
+
+struct RtInstr {
+    priv op: u64
+    priv a: u64
+    priv b: u64
+    priv targets: Vec<u64>
+    priv else_pc: i64
+    priv end_pc: i64
+}
+
+struct RtFunction {
+    priv type_idx: u64
+    priv locals: Vec<u64>
+    priv instrs: Vec<RtInstr>
+}
+
+struct RtGlobal {
+    priv kind: u64
+    priv mutable: bool
+    priv init_bits: u64
+}
+
+struct RtExport {
+    priv name: str
+    priv kind: u64
+    priv index: u64
+}
+
+struct RtData {
+    priv offset: u64
+    priv bytes: Vec<u64>
+}
+
+struct RtModule {
+    priv types: Vec<RtFuncType>
+    priv func_types: Vec<u64>
+    priv functions: Vec<RtFunction>
+    priv globals: Vec<RtGlobal>
+    priv exports: Vec<RtExport>
+    priv datas: Vec<RtData>
+    priv has_memory: bool
+    priv memory_initial: u64
+    priv memory_maximum: u64
+}
+
+/// A live guest instance. One instance serves one guest; never clone
+/// a live instance (clone forks fuel, memory, and discard state, the
+/// same hazard as Sandbox/HostShim). Any trap discards it forever.
+pub struct WasmInstance {
+    priv module: RtModule
+    priv memory: Vec<u64>
+    priv globals: Vec<WasmValue>
+    priv limits: RuntimeLimits
+    priv fuel_left: u64
+    priv discarded: bool
+    priv trap_reason: str
+    priv valid: bool
+    priv invalid_reason: str
+}
+
+pub fn WasmInstance.is_valid(inst: WasmInstance) -> bool { inst.valid }
+pub fn WasmInstance.invalid_reason(inst: WasmInstance) -> str { inst.invalid_reason.clone() }
+pub fn WasmInstance.is_discarded(inst: WasmInstance) -> bool { inst.discarded }
+pub fn WasmInstance.trap_reason(inst: WasmInstance) -> str { inst.trap_reason.clone() }
+pub fn WasmInstance.fuel_left(inst: WasmInstance) -> u64 { inst.fuel_left }
+pub fn WasmInstance.memory_pages(inst: WasmInstance) -> u64 { inst.memory.len() / 65536 }
+
+/// Host-side memory inspection: the byte at addr, or -1 out of
+/// bounds. Read-only; there is no host write into guest memory.
+pub fn WasmInstance.memory_byte(inst: WasmInstance, addr: u64) -> i64 {
+    if addr >= inst.memory.len() { return -1 }
+    inst.memory[addr].to_i64()
+}
+
+/// Names of exported functions, in declaration order.
+pub fn WasmInstance.exported_functions(inst: WasmInstance) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for e in inst.module.exports {
+        if e.kind == 0 { out.push(e.name.clone()) }
+    }
+    out
+}
+
+fn rt_empty_module() -> RtModule {
+    RtModule {
+        types: Vec.new<RtFuncType>(),
+        func_types: Vec.new<u64>(),
+        functions: Vec.new<RtFunction>(),
+        globals: Vec.new<RtGlobal>(),
+        exports: Vec.new<RtExport>(),
+        datas: Vec.new<RtData>(),
+        has_memory: false,
+        memory_initial: 0,
+        memory_maximum: 0,
+    }
+}
+
+fn rt_invalid_instance(limits: RuntimeLimits, reason: str) -> WasmInstance {
+    WasmInstance {
+        module: rt_empty_module(),
+        memory: Vec.new<u64>(),
+        globals: Vec.new<WasmValue>(),
+        limits: limits.clone(),
+        fuel_left: 0,
+        discarded: true,
+        trap_reason: reason.clone(),
+        valid: false,
+        invalid_reason: reason.clone(),
+    }
+}
+
+// ---- wrapping arithmetic (overflow must wrap, never panic) ----
+
+fn rt_wrap_add64(x: u64, y: u64) -> u64 {
+    let lo = (x & 4294967295) + (y & 4294967295)
+    let hi = (x >> 32) + (y >> 32) + (lo >> 32)
+    ((hi & 4294967295) << 32) | (lo & 4294967295)
+}
+
+fn rt_wrap_sub64(x: u64, y: u64) -> u64 {
+    rt_wrap_add64(x, rt_wrap_add64(18446744073709551615 - y, 1))
+}
+
+fn rt_wrap_mul64(x: u64, y: u64) -> u64 {
+    let xlo = x & 4294967295
+    let xhi = x >> 32
+    let ylo = y & 4294967295
+    let yhi = y >> 32
+    let lo = xlo * ylo
+    let mid = (xlo * yhi) & 4294967295
+    let mid2 = (xhi * ylo) & 4294967295
+    let hi = (lo >> 32) + mid + mid2
+    ((hi & 4294967295) << 32) | (lo & 4294967295)
+}
+
+fn rt_sign_extend(bits: u64, width: u64) -> i64 {
+    let masked = if width >= 64 { bits } else { bits & ((1 << width) - 1) }
+    let sign = 1 << (width - 1)
+    if masked & sign == 0 { return masked.to_i64() }
+    // -(2^width - masked), computed without overflow.
+    let magnitude = (1 << width) - masked
+    0 - magnitude.to_i64()
+}
+
+fn rt_bits_to_i64(bits: u64) -> i64 {
+    if bits < 9223372036854775808 { return bits.to_i64() }
+    // bits = 2^64 - magnitude, magnitude in 1..2^63.
+    let magnitude = rt_wrap_sub64(0, bits)
+    if magnitude == 9223372036854775808 { return -9223372036854775807 - 1 }
+    0 - magnitude.to_i64()
+}
+
+fn rt_i64_to_bits(v: i64) -> u64 {
+    if v >= 0 { return v.to_u64() }
+    rt_wrap_sub64(0, (0 - (v + 1)).to_u64() + 1)
+}
+
+fn rt_clz(bits: u64, width: u64) -> u64 {
+    let n: u64 = 0
+    loop {
+        if n >= width { break }
+        if bits & (1 << (width - 1 - n)) != 0 { break }
+        n = n + 1
+    }
+    n
+}
+
+fn rt_ctz(bits: u64, width: u64) -> u64 {
+    let n: u64 = 0
+    loop {
+        if n >= width { break }
+        if bits & (1 << n) != 0 { break }
+        n = n + 1
+    }
+    n
+}
+
+fn rt_popcnt(bits: u64, width: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= width { break }
+        if bits & (1 << i) != 0 { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+fn rt_rotl(bits: u64, shift: u64, width: u64) -> u64 {
+    let s = shift % width
+    let mask = if width >= 64 { 18446744073709551615 } else { (1 << width) - 1 }
+    let x = bits & mask
+    if s == 0 { return x }
+    ((x << s) | (x >> (width - s))) & mask
+}
+
+fn rt_rotr(bits: u64, shift: u64, width: u64) -> u64 {
+    let s = shift % width
+    let mask = if width >= 64 { 18446744073709551615 } else { (1 << width) - 1 }
+    let x = bits & mask
+    if s == 0 { return x }
+    ((x >> s) | (x << (width - s))) & mask
+}
+
+// ---- binary parser (every read bounds-checked, fail-closed) ----
+
+struct RtCursor {
+    priv bytes: Vec<u64>
+    priv pos: u64
+    priv end: u64
+}
+
+fn RtCursor.byte(mut c: RtCursor) -> (bool, u64) {
+    if c.pos >= c.end || c.pos >= c.bytes.len() { return (false, 0) }
+    let b = c.bytes[c.pos]
+    c.pos = c.pos + 1
+    (true, b)
+}
+
+fn RtCursor.peek(c: RtCursor) -> (bool, u64) {
+    if c.pos >= c.end || c.pos >= c.bytes.len() { return (false, 0) }
+    (true, c.bytes[c.pos])
+}
+
+// Unsigned LEB128, at most 10 bytes, value must fit u64; a tenth
+// byte may only contribute bit 63. Overlong encodings that still fit
+// are accepted (the spec permits padded LEB128), truncated or
+// overflowing ones refuse.
+fn RtCursor.uleb(mut c: RtCursor) -> (bool, u64) {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    loop {
+        let got = c.byte()
+        if !got.0 { return (false, 0) }
+        let b = got.1
+        count = count + 1
+        if count > 10 { return (false, 0) }
+        let low = b & 127
+        if shift == 63 && low > 1 { return (false, 0) }
+        if shift < 64 {
+            result = result | (low << shift)
+        }
+        if b & 128 == 0 { return (true, result) }
+        shift = shift + 7
+        if shift > 63 && count >= 10 { return (false, 0) }
+    }
+    (false, 0)
+}
+
+// Signed LEB128 for i32/i64 constants; max_bytes is 5 or 10 and the
+// decoded value must fit the target width.
+fn RtCursor.sleb(mut c: RtCursor, max_bytes: u64, width: u64) -> (bool, u64) {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    let sign: bool = false
+    loop {
+        let got = c.byte()
+        if !got.0 { return (false, 0) }
+        let b = got.1
+        count = count + 1
+        if count > max_bytes { return (false, 0) }
+        let low = b & 127
+        if shift < 64 {
+            // Bits past the target width must be pure sign extension.
+            if shift + 7 > width {
+                let keep = width - shift
+                let excess = low >> keep
+                let want = if low & (1 << (keep - 1)) != 0 { (127 >> keep) } else { 0 }
+                if excess != want { return (false, 0) }
+            }
+            result = result | ((low << shift) & rt_mask(width))
+        }
+        sign = b & 64 != 0
+        shift = shift + 7
+        if b & 128 == 0 {
+            if sign && shift < width {
+                result = result | (rt_mask(width) & (rt_mask(width) << shift))
+            }
+            if sign && shift >= width {
+                // Sign bit already inside the width; nothing to fill.
+            }
+            return (true, result & rt_mask(width))
+        }
+    }
+    (false, 0)
+}
+
+fn rt_mask(width: u64) -> u64 {
+    if width >= 64 { return 18446744073709551615 }
+    (1 << width) - 1
+}
+
+fn rt_valtype(b: u64) -> u64 {
+    if b == 127 { return 32 }
+    if b == 126 { return 64 }
+    0
+}
+
+fn rt_name(mut c: RtCursor) -> (bool, str) {
+    let len_got = c.uleb()
+    if !len_got.0 { return (false, "") }
+    let len = len_got.1
+    if len > 1024 { return (false, "") }
+    if len > c.end - c.pos { return (false, "") }
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let got = c.byte()
+        if !got.0 { return (false, "") }
+        if got.1 == 0 { return (false, "") }
+        buf.push_byte(got.1.to_u8())
+        i = i + 1
+    }
+    // Invalid UTF-8 refuses: to_str failure maps to a sentinel that
+    // can never be a real export name lookup hit by accident.
+    let text = buf.to_str() ?? "\u{1}invalid-name"
+    if text == "\u{1}invalid-name" { return (false, "") }
+    (true, text)
+}
+
+// Constant initializer expression: i32.const / i64.const /
+// global.get of an earlier immutable global, then end. Returns
+// (ok, kind, bits).
+fn rt_const_expr(mut c: RtCursor, globals: Vec<RtGlobal>) -> (bool, u64, u64) {
+    let got = c.byte()
+    if !got.0 { return (false, 0, 0) }
+    let kind: u64 = 0
+    let bits: u64 = 0
+    if got.1 == 65 {
+        let v = c.sleb(5, 32)
+        if !v.0 { return (false, 0, 0) }
+        kind = 32
+        bits = v.1
+    } else if got.1 == 66 {
+        let v = c.sleb(10, 64)
+        if !v.0 { return (false, 0, 0) }
+        kind = 64
+        bits = v.1
+    } else if got.1 == 35 {
+        let idx = c.uleb()
+        if !idx.0 || idx.1 >= globals.len() { return (false, 0, 0) }
+        let g = globals[idx.1].clone()
+        if g.mutable { return (false, 0, 0) }
+        kind = g.kind
+        bits = g.init_bits
+    } else {
+        return (false, 0, 0)
+    }
+    let end = c.byte()
+    if !end.0 || end.1 != 11 { return (false, 0, 0) }
+    (true, kind, bits)
+}
+
+// ---- instruction decoding ----
+
+fn rt_instr(op: u64) -> RtInstr {
+    RtInstr { op: op, a: 0, b: 0, targets: Vec.new<u64>(), else_pc: -1, end_pc: -1 }
+}
+
+// Natural alignment (log2 bytes) for a memory opcode, or 99 when the
+// opcode is not a load/store. Width in bytes via rt_mem_width.
+fn rt_mem_align(op: u64) -> u64 {
+    if op == 40 || op == 54 { return 2 }
+    if op == 41 || op == 55 { return 3 }
+    if op == 44 || op == 45 || op == 48 || op == 49 || op == 58 || op == 60 { return 0 }
+    if op == 46 || op == 47 || op == 50 || op == 51 || op == 59 || op == 61 { return 1 }
+    if op == 52 || op == 53 || op == 62 { return 2 }
+    99
+}
+
+fn rt_mem_width(op: u64) -> u64 {
+    if op == 44 || op == 45 || op == 48 || op == 49 || op == 58 || op == 60 { return 1 }
+    if op == 46 || op == 47 || op == 50 || op == 51 || op == 59 || op == 61 { return 2 }
+    if op == 40 || op == 52 || op == 53 || op == 54 || op == 62 { return 4 }
+    if op == 41 || op == 55 { return 8 }
+    0
+}
+
+fn rt_is_load(op: u64) -> bool { op >= 40 && op <= 53 }
+fn rt_is_store(op: u64) -> bool { op >= 54 && op <= 62 }
+
+// Decode one function body. Returns (ok, reason, instrs). Matching
+// else/end indices are resolved here; operand typing is validated
+// separately in rt_validate_function.
+fn rt_decode_body(mut c: RtCursor) -> (bool, str, Vec<RtInstr>) {
+    let instrs: Vec<RtInstr> = Vec.new<RtInstr>()
+    let open: Vec<u64> = Vec.new<u64>()
+    loop {
+        if instrs.len() > 100000 { return (false, "function_too_large", instrs) }
+        let got = c.byte()
+        if !got.0 { return (false, "truncated_function", instrs) }
+        let op = got.1
+        let ins = rt_instr(op)
+        if op == 2 || op == 3 || op == 4 {
+            // block / loop / if: block type empty, i32, or i64 only.
+            let bt = c.byte()
+            if !bt.0 { return (false, "truncated_function", instrs) }
+            if bt.1 == 64 {
+                ins.a = 0
+            } else if bt.1 == 127 {
+                ins.a = 32
+            } else if bt.1 == 126 {
+                ins.a = 64
+            } else {
+                return (false, "unsupported_block_type", instrs)
+            }
+            if open.len() >= 256 { return (false, "nesting_too_deep", instrs) }
+            open.push(instrs.len())
+        } else if op == 5 {
+            if open.len() == 0 { return (false, "else_without_if", instrs) }
+            let top = open[open.len() - 1]
+            if instrs[top].op != 4 { return (false, "else_without_if", instrs) }
+            if instrs[top].else_pc >= 0 { return (false, "duplicate_else", instrs) }
+            instrs[top].else_pc = instrs.len().to_i64()
+            ins.a = top
+        } else if op == 11 {
+            if open.len() == 0 {
+                // Function end: must be the last byte of the body.
+                instrs.push(ins)
+                if c.pos != c.end { return (false, "trailing_bytes_in_function", instrs) }
+                return (true, "ok", instrs)
+            }
+            let top = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            instrs[top].end_pc = instrs.len().to_i64()
+            if instrs[top].else_pc >= 0 {
+                instrs[instrs[top].else_pc.to_u64()].end_pc = instrs.len().to_i64()
+            }
+            ins.a = top
+        } else if op == 12 || op == 13 {
+            let d = c.uleb()
+            if !d.0 { return (false, "truncated_function", instrs) }
+            ins.a = d.1
+        } else if op == 14 {
+            let n = c.uleb()
+            if !n.0 || n.1 > 1024 { return (false, "bad_br_table", instrs) }
+            let i: u64 = 0
+            loop {
+                if i >= n.1 { break }
+                let d = c.uleb()
+                if !d.0 { return (false, "truncated_function", instrs) }
+                ins.targets.push(d.1)
+                i = i + 1
+            }
+            let dflt = c.uleb()
+            if !dflt.0 { return (false, "truncated_function", instrs) }
+            ins.a = dflt.1
+        } else if op == 16 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36 {
+            let idx = c.uleb()
+            if !idx.0 { return (false, "truncated_function", instrs) }
+            ins.a = idx.1
+        } else if rt_is_load(op) || rt_is_store(op) {
+            let align = c.uleb()
+            if !align.0 { return (false, "truncated_function", instrs) }
+            let offset = c.uleb()
+            if !offset.0 { return (false, "truncated_function", instrs) }
+            if align.1 > rt_mem_align(op) { return (false, "alignment_too_large", instrs) }
+            if offset.1 > 4294967295 { return (false, "offset_too_large", instrs) }
+            ins.a = offset.1
+            ins.b = align.1
+        } else if op == 63 || op == 64 {
+            let reserved = c.byte()
+            if !reserved.0 || reserved.1 != 0 { return (false, "bad_reserved_byte", instrs) }
+        } else if op == 65 {
+            let v = c.sleb(5, 32)
+            if !v.0 { return (false, "bad_constant", instrs) }
+            ins.a = v.1
+        } else if op == 66 {
+            let v = c.sleb(10, 64)
+            if !v.0 { return (false, "bad_constant", instrs) }
+            ins.a = v.1
+        } else if rt_plain_op(op) {
+            // No immediate.
+        } else {
+            return (false, "unsupported_opcode", instrs)
+        }
+        instrs.push(ins)
+    }
+    (false, "truncated_function", instrs)
+}
+
+// Opcodes with no immediate in the supported subset.
+fn rt_plain_op(op: u64) -> bool {
+    if op == 0 || op == 1 || op == 15 { return true }
+    if op == 26 || op == 27 { return true }
+    if op >= 69 && op <= 90 { return true }
+    if op >= 103 && op <= 138 { return true }
+    if op == 167 || op == 172 || op == 173 { return true }
+    if op >= 192 && op <= 196 { return true }
+    false
+}
+
+// ---- validation (operand typing, fail-closed) ----
+
+struct RtFrame {
+    priv kind: u64
+    priv results: Vec<u64>
+    priv height: u64
+    priv unreachable: bool
+    priv else_seen: bool
+}
+
+// Pop one operand of the expected kind (0 = any). In unreachable
+// code the stack is polymorphic at the frame height.
+fn rt_pop(mut stack: Vec<u64>, frames: Vec<RtFrame>, expect: u64) -> (bool, u64) {
+    let frame = frames[frames.len() - 1].clone()
+    if stack.len() <= frame.height {
+        if frame.unreachable { return (true, expect) }
+        return (false, 0)
+    }
+    let top = stack[stack.len() - 1]
+    stack.truncate(stack.len() - 1)
+    if expect != 0 && top != expect { return (false, 0) }
+    (true, top)
+}
+
+fn rt_push(mut stack: Vec<u64>, kind: u64, max_stack: u64) -> bool {
+    if stack.len() >= max_stack { return false }
+    stack.push(kind)
+    true
+}
+
+// Check the top of stack matches kinds without consuming (branch
+// label arity). Polymorphic when unreachable at frame height.
+fn rt_check_top(stack: Vec<u64>, frames: Vec<RtFrame>, kinds: Vec<u64>) -> bool {
+    let frame = frames[frames.len() - 1].clone()
+    if kinds.len() == 0 { return true }
+    if stack.len() < frame.height + kinds.len() {
+        return frame.unreachable && stack.len() >= frame.height
+    }
+    let base = stack.len() - kinds.len()
+    let i: u64 = 0
+    loop {
+        if i >= kinds.len() { break }
+        if stack[base + i] != kinds[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn rt_label_kinds(frames: Vec<RtFrame>, depth: u64) -> (bool, Vec<u64>) {
+    if depth >= frames.len() { return (false, Vec.new<u64>()) }
+    let frame = frames[frames.len() - 1 - depth].clone()
+    if frame.kind == 3 {
+        // Loop label takes its parameters: none in this subset.
+        return (true, Vec.new<u64>())
+    }
+    (true, frame.results.clone())
+}
+
+fn rt_mark_unreachable(mut stack: Vec<u64>, mut frames: Vec<RtFrame>) {
+    let top = frames.len() - 1
+    stack.truncate(frames[top].height)
+    frames[top].unreachable = true
+}
+
+// Numeric opcode signature: (valid, pops as kinds, push kind or 0).
+fn rt_numeric_sig(op: u64) -> (bool, Vec<u64>, u64) {
+    let pops: Vec<u64> = Vec.new<u64>()
+    if op == 69 { pops.push(32); return (true, pops, 32) }
+    if op >= 70 && op <= 79 { pops.push(32); pops.push(32); return (true, pops, 32) }
+    if op == 80 { pops.push(64); return (true, pops, 32) }
+    if op >= 81 && op <= 90 { pops.push(64); pops.push(64); return (true, pops, 32) }
+    if op >= 103 && op <= 105 { pops.push(32); return (true, pops, 32) }
+    if op >= 106 && op <= 120 { pops.push(32); pops.push(32); return (true, pops, 32) }
+    if op >= 121 && op <= 123 { pops.push(64); return (true, pops, 64) }
+    if op >= 124 && op <= 138 { pops.push(64); pops.push(64); return (true, pops, 64) }
+    if op == 167 { pops.push(64); return (true, pops, 32) }
+    if op == 172 || op == 173 { pops.push(32); return (true, pops, 64) }
+    if op == 192 || op == 193 { pops.push(32); return (true, pops, 32) }
+    if op >= 194 && op <= 196 { pops.push(64); return (true, pops, 64) }
+    (false, pops, 0)
+}
+
+fn rt_validate_function(module: RtModule, func: RtFunction, max_stack: u64) -> (bool, str) {
+    let ftype = module.types[func.type_idx].clone()
+    let locals: Vec<u64> = Vec.new<u64>()
+    for p in ftype.params { locals.push(p) }
+    for l in func.locals { locals.push(l) }
+    let stack: Vec<u64> = Vec.new<u64>()
+    let frames: Vec<RtFrame> = Vec.new<RtFrame>()
+    frames.push(RtFrame { kind: 0, results: ftype.results.clone(), height: 0, unreachable: false, else_seen: false })
+    let pc: u64 = 0
+    loop {
+        if pc >= func.instrs.len() { return (false, "missing_function_end") }
+        let ins = func.instrs[pc].clone()
+        let op = ins.op
+        if op == 0 {
+            rt_mark_unreachable(mut stack, mut frames)
+        } else if op == 1 {
+            // nop
+        } else if op == 2 || op == 3 || op == 4 {
+            if op == 4 {
+                if !rt_pop(mut stack, frames, 32).0 { return (false, "type_mismatch") }
+            }
+            let results: Vec<u64> = Vec.new<u64>()
+            if ins.a != 0 { results.push(ins.a) }
+            frames.push(RtFrame { kind: op, results: results, height: stack.len(), unreachable: false, else_seen: false })
+        } else if op == 5 {
+            let frame = frames[frames.len() - 1].clone()
+            if frame.kind != 4 || frame.else_seen { return (false, "else_without_if") }
+            if !rt_check_top(stack, frames, frame.results.clone()) { return (false, "type_mismatch") }
+            if !frame.unreachable && stack.len() != frame.height + frame.results.len() {
+                return (false, "type_mismatch")
+            }
+            stack.truncate(frame.height)
+            frames[frames.len() - 1].else_seen = true
+            frames[frames.len() - 1].unreachable = false
+        } else if op == 11 {
+            let frame = frames[frames.len() - 1].clone()
+            if frame.kind == 4 && frame.results.len() > 0 && !frame.else_seen {
+                return (false, "if_result_without_else")
+            }
+            if !rt_check_top(stack, frames, frame.results.clone()) { return (false, "type_mismatch") }
+            if !frame.unreachable && stack.len() != frame.height + frame.results.len() {
+                return (false, "type_mismatch")
+            }
+            frames.truncate(frames.len() - 1)
+            stack.truncate(frame.height)
+            if frames.len() == 0 {
+                if pc != func.instrs.len() - 1 { return (false, "trailing_instructions") }
+                return (true, "ok")
+            }
+            for r in frame.results {
+                if !rt_push(mut stack, r, max_stack) { return (false, "stack_too_deep") }
+            }
+        } else if op == 12 || op == 15 {
+            let depth = if op == 15 { frames.len() - 1 } else { ins.a }
+            let label = rt_label_kinds(frames, depth)
+            if !label.0 { return (false, "branch_depth_too_large") }
+            if !rt_check_top(stack, frames, label.1) { return (false, "type_mismatch") }
+            rt_mark_unreachable(mut stack, mut frames)
+        } else if op == 13 {
+            if !rt_pop(mut stack, frames, 32).0 { return (false, "type_mismatch") }
+            let label = rt_label_kinds(frames, ins.a)
+            if !label.0 { return (false, "branch_depth_too_large") }
+            if !rt_check_top(stack, frames, label.1) { return (false, "type_mismatch") }
+        } else if op == 14 {
+            if !rt_pop(mut stack, frames, 32).0 { return (false, "type_mismatch") }
+            let dflt = rt_label_kinds(frames, ins.a)
+            if !dflt.0 { return (false, "branch_depth_too_large") }
+            for target in ins.targets {
+                let label = rt_label_kinds(frames, target)
+                if !label.0 { return (false, "branch_depth_too_large") }
+                if label.1.len() != dflt.1.len() { return (false, "br_table_arity_mismatch") }
+                if !rt_check_top(stack, frames, label.1) { return (false, "type_mismatch") }
+            }
+            if !rt_check_top(stack, frames, dflt.1) { return (false, "type_mismatch") }
+            rt_mark_unreachable(mut stack, mut frames)
+        } else if op == 16 {
+            if ins.a >= module.func_types.len() { return (false, "call_index_out_of_range") }
+            let callee = module.types[module.func_types[ins.a]].clone()
+            let i = callee.params.len()
+            loop {
+                if i == 0 { break }
+                i = i - 1
+                if !rt_pop(mut stack, frames, callee.params[i]).0 { return (false, "type_mismatch") }
+            }
+            for r in callee.results {
+                if !rt_push(mut stack, r, max_stack) { return (false, "stack_too_deep") }
+            }
+        } else if op == 26 {
+            if !rt_pop(mut stack, frames, 0).0 { return (false, "type_mismatch") }
+        } else if op == 27 {
+            if !rt_pop(mut stack, frames, 32).0 { return (false, "type_mismatch") }
+            let first = rt_pop(mut stack, frames, 0)
+            if !first.0 { return (false, "type_mismatch") }
+            let second = rt_pop(mut stack, frames, first.1)
+            if !second.0 { return (false, "type_mismatch") }
+            let kind = if first.1 != 0 { first.1 } else if second.1 != 0 { second.1 } else { 32 }
+            if !rt_push(mut stack, kind, max_stack) { return (false, "stack_too_deep") }
+        } else if op == 32 || op == 33 || op == 34 {
+            if ins.a >= locals.len() { return (false, "local_index_out_of_range") }
+            let kind = locals[ins.a]
+            if op == 32 {
+                if !rt_push(mut stack, kind, max_stack) { return (false, "stack_too_deep") }
+            } else {
+                if !rt_pop(mut stack, frames, kind).0 { return (false, "type_mismatch") }
+                if op == 34 && !rt_push(mut stack, kind, max_stack) { return (false, "stack_too_deep") }
+            }
+        } else if op == 35 || op == 36 {
+            if ins.a >= module.globals.len() { return (false, "global_index_out_of_range") }
+            let g = module.globals[ins.a].clone()
+            if op == 35 {
+                if !rt_push(mut stack, g.kind, max_stack) { return (false, "stack_too_deep") }
+            } else {
+                if !g.mutable { return (false, "global_immutable") }
+                if !rt_pop(mut stack, frames, g.kind).0 { return (false, "type_mismatch") }
+            }
+        } else if rt_is_load(op) || rt_is_store(op) || op == 63 || op == 64 {
+            if !module.has_memory { return (false, "memory_absent") }
+            if rt_is_load(op) {
+                if !rt_pop(mut stack, frames, 32).0 { return (false, "type_mismatch") }
+                let kind = if op == 41 || (op >= 48 && op <= 53) { 64 } else { 32 }
+                if !rt_push(mut stack, kind, max_stack) { return (false, "stack_too_deep") }
+            } else if rt_is_store(op) {
+                let kind = if op == 55 || op >= 60 { 64 } else { 32 }
+                if !rt_pop(mut stack, frames, kind).0 { return (false, "type_mismatch") }
+                if !rt_pop(mut stack, frames, 32).0 { return (false, "type_mismatch") }
+            } else if op == 63 {
+                if !rt_push(mut stack, 32, max_stack) { return (false, "stack_too_deep") }
+            } else {
+                if !rt_pop(mut stack, frames, 32).0 { return (false, "type_mismatch") }
+                if !rt_push(mut stack, 32, max_stack) { return (false, "stack_too_deep") }
+            }
+        } else if op == 65 {
+            if !rt_push(mut stack, 32, max_stack) { return (false, "stack_too_deep") }
+        } else if op == 66 {
+            if !rt_push(mut stack, 64, max_stack) { return (false, "stack_too_deep") }
+        } else {
+            let sig = rt_numeric_sig(op)
+            if !sig.0 { return (false, "unsupported_opcode") }
+            let i = sig.1.len()
+            loop {
+                if i == 0 { break }
+                i = i - 1
+                if !rt_pop(mut stack, frames, sig.1[i]).0 { return (false, "type_mismatch") }
+            }
+            if !rt_push(mut stack, sig.2, max_stack) { return (false, "stack_too_deep") }
+        }
+        pc = pc + 1
+    }
+    (false, "missing_function_end")
+}
+
+// ---- module parsing and instantiation ----
+
+fn rt_parse_module(bytes: Vec<u64>, limits: RuntimeLimits) -> (bool, str, RtModule) {
+    let module = rt_empty_module()
+    if bytes.len() > limits.max_module_bytes { return (false, "module_too_large", module) }
+    if bytes.len() < 8 { return (false, "truncated_module", module) }
+    for b in bytes {
+        if b > 255 { return (false, "byte_out_of_range", module) }
+    }
+    if bytes[0] != 0 || bytes[1] != 97 || bytes[2] != 115 || bytes[3] != 109 {
+        return (false, "bad_magic", module)
+    }
+    if bytes[4] != 1 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0 {
+        return (false, "unsupported_version", module)
+    }
+    let c = RtCursor { bytes: bytes.clone(), pos: 8, end: bytes.len() }
+    let last_section: i64 = -1
+    let saw_code: bool = false
+    let total_instrs: u64 = 0
+    loop {
+        if c.pos >= c.end { break }
+        let id_got = c.byte()
+        if !id_got.0 { return (false, "truncated_module", module) }
+        let id = id_got.1
+        let size_got = c.uleb()
+        if !size_got.0 { return (false, "truncated_module", module) }
+        let size = size_got.1
+        if size > c.end - c.pos { return (false, "section_out_of_bounds", module) }
+        let section_end = c.pos + size
+        if id == 0 {
+            // Custom section: skipped, anywhere, any number.
+            c.pos = section_end
+        } else {
+            if id > 11 { return (false, "unsupported_section", module) }
+            if id.to_i64() <= last_section { return (false, "section_out_of_order", module) }
+            last_section = id.to_i64()
+            let s = RtCursor { bytes: bytes.clone(), pos: c.pos, end: section_end }
+            if id == 1 {
+                let count = s.uleb()
+                if !count.0 || count.1 > 1024 { return (false, "bad_type_section", module) }
+                let i: u64 = 0
+                loop {
+                    if i >= count.1 { break }
+                    let form = s.byte()
+                    if !form.0 || form.1 != 96 { return (false, "bad_type_section", module) }
+                    let params: Vec<u64> = Vec.new<u64>()
+                    let np = s.uleb()
+                    if !np.0 || np.1 > 64 { return (false, "bad_type_section", module) }
+                    let j: u64 = 0
+                    loop {
+                        if j >= np.1 { break }
+                        let t = s.byte()
+                        if !t.0 || rt_valtype(t.1) == 0 { return (false, "unsupported_value_type", module) }
+                        params.push(rt_valtype(t.1))
+                        j = j + 1
+                    }
+                    let results: Vec<u64> = Vec.new<u64>()
+                    let nr = s.uleb()
+                    if !nr.0 || nr.1 > 64 { return (false, "bad_type_section", module) }
+                    j = 0
+                    loop {
+                        if j >= nr.1 { break }
+                        let t = s.byte()
+                        if !t.0 || rt_valtype(t.1) == 0 { return (false, "unsupported_value_type", module) }
+                        results.push(rt_valtype(t.1))
+                        j = j + 1
+                    }
+                    module.types.push(RtFuncType { params: params, results: results })
+                    i = i + 1
+                }
+            } else if id == 2 {
+                let count = s.uleb()
+                if !count.0 { return (false, "bad_import_section", module) }
+                if count.1 > 0 { return (false, "imports_refused", module) }
+            } else if id == 3 {
+                let count = s.uleb()
+                if !count.0 || count.1 > 4096 { return (false, "bad_function_section", module) }
+                let i: u64 = 0
+                loop {
+                    if i >= count.1 { break }
+                    let t = s.uleb()
+                    if !t.0 || t.1 >= module.types.len() { return (false, "type_index_out_of_range", module) }
+                    module.func_types.push(t.1)
+                    i = i + 1
+                }
+            } else if id == 4 {
+                return (false, "tables_refused", module)
+            } else if id == 5 {
+                let count = s.uleb()
+                if !count.0 || count.1 > 1 { return (false, "bad_memory_section", module) }
+                if count.1 == 1 {
+                    let flags = s.uleb()
+                    if !flags.0 || flags.1 > 1 { return (false, "unsupported_memory_flags", module) }
+                    let initial = s.uleb()
+                    if !initial.0 { return (false, "bad_memory_section", module) }
+                    if flags.1 == 0 { return (false, "memory_maximum_required", module) }
+                    let maximum = s.uleb()
+                    if !maximum.0 { return (false, "bad_memory_section", module) }
+                    if initial.1 > limits.max_memory_pages || maximum.1 > limits.max_memory_pages {
+                        return (false, "memory_pages_over_cap", module)
+                    }
+                    if maximum.1 < initial.1 { return (false, "memory_maximum_below_initial", module) }
+                    module.has_memory = true
+                    module.memory_initial = initial.1
+                    module.memory_maximum = maximum.1
+                }
+            } else if id == 6 {
+                let count = s.uleb()
+                if !count.0 || count.1 > 1024 { return (false, "bad_global_section", module) }
+                let i: u64 = 0
+                loop {
+                    if i >= count.1 { break }
+                    let t = s.byte()
+                    if !t.0 || rt_valtype(t.1) == 0 { return (false, "unsupported_value_type", module) }
+                    let mutability = s.byte()
+                    if !mutability.0 || mutability.1 > 1 { return (false, "bad_global_section", module) }
+                    let init = rt_const_expr(mut s, module.globals.clone())
+                    if !init.0 { return (false, "bad_global_initializer", module) }
+                    if init.1 != rt_valtype(t.1) { return (false, "global_initializer_type_mismatch", module) }
+                    module.globals.push(RtGlobal { kind: rt_valtype(t.1), mutable: mutability.1 == 1, init_bits: init.2 })
+                    i = i + 1
+                }
+            } else if id == 7 {
+                let count = s.uleb()
+                if !count.0 || count.1 > 4096 { return (false, "bad_export_section", module) }
+                let i: u64 = 0
+                loop {
+                    if i >= count.1 { break }
+                    let name = rt_name(mut s)
+                    if !name.0 || name.1.is_empty() { return (false, "bad_export_name", module) }
+                    for e in module.exports {
+                        if e.name == name.1 { return (false, "duplicate_export", module) }
+                    }
+                    let kind = s.byte()
+                    if !kind.0 || kind.1 > 3 { return (false, "bad_export_section", module) }
+                    if kind.1 == 1 { return (false, "tables_refused", module) }
+                    let index = s.uleb()
+                    if !index.0 { return (false, "bad_export_section", module) }
+                    if kind.1 == 0 && index.1 >= module.func_types.len() {
+                        return (false, "export_index_out_of_range", module)
+                    }
+                    if kind.1 == 2 && (!module.has_memory || index.1 != 0) {
+                        return (false, "export_index_out_of_range", module)
+                    }
+                    if kind.1 == 3 && index.1 >= module.globals.len() {
+                        return (false, "export_index_out_of_range", module)
+                    }
+                    module.exports.push(RtExport { name: name.1, kind: kind.1, index: index.1 })
+                    i = i + 1
+                }
+            } else if id == 8 {
+                return (false, "start_section_refused", module)
+            } else if id == 9 {
+                return (false, "elements_refused", module)
+            } else if id == 10 {
+                saw_code = true
+                let count = s.uleb()
+                if !count.0 { return (false, "bad_code_section", module) }
+                if count.1 != module.func_types.len() {
+                    return (false, "function_code_count_mismatch", module)
+                }
+                let i: u64 = 0
+                loop {
+                    if i >= count.1 { break }
+                    let body_size = s.uleb()
+                    if !body_size.0 || body_size.1 > s.end - s.pos {
+                        return (false, "function_body_out_of_bounds", module)
+                    }
+                    let body_end = s.pos + body_size.1
+                    let body = RtCursor { bytes: bytes.clone(), pos: s.pos, end: body_end }
+                    let groups = body.uleb()
+                    if !groups.0 || groups.1 > 1024 { return (false, "bad_locals", module) }
+                    let locals: Vec<u64> = Vec.new<u64>()
+                    let g: u64 = 0
+                    loop {
+                        if g >= groups.1 { break }
+                        let n = body.uleb()
+                        if !n.0 || n.1 > 1024 { return (false, "bad_locals", module) }
+                        let t = body.byte()
+                        if !t.0 || rt_valtype(t.1) == 0 { return (false, "unsupported_value_type", module) }
+                        let k: u64 = 0
+                        loop {
+                            if k >= n.1 { break }
+                            locals.push(rt_valtype(t.1))
+                            if locals.len() > 1024 { return (false, "too_many_locals", module) }
+                            k = k + 1
+                        }
+                        g = g + 1
+                    }
+                    let params_len = module.types[module.func_types[i]].params.len()
+                    if params_len + locals.len() > 1024 { return (false, "too_many_locals", module) }
+                    let decoded = rt_decode_body(mut body)
+                    if !decoded.0 { return (false, decoded.1, module) }
+                    total_instrs = total_instrs + decoded.2.len()
+                    if total_instrs > 1000000 { return (false, "module_too_large", module) }
+                    module.functions.push(RtFunction { type_idx: module.func_types[i], locals: locals, instrs: decoded.2 })
+                    s.pos = body_end
+                    i = i + 1
+                }
+            } else if id == 11 {
+                let count = s.uleb()
+                if !count.0 || count.1 > 1024 { return (false, "bad_data_section", module) }
+                let i: u64 = 0
+                loop {
+                    if i >= count.1 { break }
+                    let kind = s.uleb()
+                    if !kind.0 || kind.1 != 0 { return (false, "unsupported_data_kind", module) }
+                    if !module.has_memory { return (false, "memory_absent", module) }
+                    let offset = rt_const_expr(mut s, module.globals.clone())
+                    if !offset.0 || offset.1 != 32 { return (false, "bad_data_offset", module) }
+                    let len = s.uleb()
+                    if !len.0 || len.1 > s.end - s.pos { return (false, "data_out_of_bounds", module) }
+                    let data_bytes: Vec<u64> = Vec.new<u64>()
+                    let j: u64 = 0
+                    loop {
+                        if j >= len.1 { break }
+                        let b = s.byte()
+                        if !b.0 { return (false, "truncated_module", module) }
+                        data_bytes.push(b.1)
+                        j = j + 1
+                    }
+                    let mem_len = module.memory_initial * 65536
+                    if offset.2 > mem_len || len.1 > mem_len - offset.2 {
+                        return (false, "data_out_of_bounds", module)
+                    }
+                    module.datas.push(RtData { offset: offset.2, bytes: data_bytes })
+                    i = i + 1
+                }
+            }
+            if s.pos != s.end { return (false, "section_trailing_bytes", module) }
+            c.pos = section_end
+        }
+    }
+    if module.func_types.len() > 0 && !saw_code {
+        return (false, "function_code_count_mismatch", module)
+    }
+    for func in module.functions {
+        let verdict = rt_validate_function(module.clone(), func.clone(), limits.max_stack)
+        if !verdict.0 { return (false, verdict.1, module) }
+    }
+    (true, "ok", module)
+}
+
+/// Parse, validate, and instantiate a module from its raw bytes
+/// (each element one byte, 0-255). Zero imports: the guest gets no
+/// host authority at all. On any refusal the returned instance is
+/// invalid and discarded, with invalid_reason naming why; check
+/// is_valid() before calling. Instantiation itself runs no guest
+/// code (a start section is refused, not executed).
+pub fn wasm_instantiate(bytes: Vec<u64>, limits: RuntimeLimits) -> WasmInstance {
+    if !runtime_limits_valid(limits.clone()) {
+        return rt_invalid_instance(limits, "invalid_limits")
+    }
+    let parsed = rt_parse_module(bytes, limits.clone())
+    if !parsed.0 {
+        return rt_invalid_instance(limits, parsed.1)
+    }
+    let module = parsed.2
+    let memory: Vec<u64> = Vec.new<u64>()
+    let mem_len = module.memory_initial * 65536
+    let i: u64 = 0
+    loop {
+        if i >= mem_len { break }
+        memory.push(0)
+        i = i + 1
+    }
+    for data in module.datas {
+        let j: u64 = 0
+        loop {
+            if j >= data.bytes.len() { break }
+            memory[data.offset + j] = data.bytes[j]
+            j = j + 1
+        }
+    }
+    let globals: Vec<WasmValue> = Vec.new<WasmValue>()
+    for g in module.globals {
+        globals.push(WasmValue { kind: g.kind, bits: g.init_bits })
+    }
+    WasmInstance {
+        module: module,
+        memory: memory,
+        globals: globals,
+        limits: limits.clone(),
+        fuel_left: limits.fuel,
+        discarded: false,
+        trap_reason: "",
+        valid: true,
+        invalid_reason: "",
+    }
+}
+
+// ---- execution ----
+
+fn rt_bool32(v: bool) -> WasmValue {
+    WasmValue { kind: 32, bits: if v { 1 } else { 0 } }
+}
+
+// Signed comparison via sign-bit flip.
+fn rt_signed_lt(x: u64, y: u64, width: u64) -> bool {
+    let sign = 1 << (width - 1)
+    (x ^ sign) < (y ^ sign)
+}
+
+// Evaluate a numeric opcode on already-popped operands (b is the
+// top). Returns (ok, reason, value); ok=false is a trap.
+fn rt_numeric(op: u64, a: WasmValue, b: WasmValue) -> (bool, str, WasmValue) {
+    let zero = WasmValue { kind: 32, bits: 0 }
+    if op == 69 { return (true, "ok", rt_bool32(a.bits == 0)) }
+    if op == 80 { return (true, "ok", rt_bool32(a.bits == 0)) }
+    if op >= 70 && op <= 79 {
+        let x = a.bits & 4294967295
+        let y = b.bits & 4294967295
+        if op == 70 { return (true, "ok", rt_bool32(x == y)) }
+        if op == 71 { return (true, "ok", rt_bool32(x != y)) }
+        if op == 72 { return (true, "ok", rt_bool32(rt_signed_lt(x, y, 32))) }
+        if op == 73 { return (true, "ok", rt_bool32(x < y)) }
+        if op == 74 { return (true, "ok", rt_bool32(rt_signed_lt(y, x, 32))) }
+        if op == 75 { return (true, "ok", rt_bool32(x > y)) }
+        if op == 76 { return (true, "ok", rt_bool32(!rt_signed_lt(y, x, 32))) }
+        if op == 77 { return (true, "ok", rt_bool32(x <= y)) }
+        if op == 78 { return (true, "ok", rt_bool32(!rt_signed_lt(x, y, 32))) }
+        return (true, "ok", rt_bool32(x >= y))
+    }
+    if op >= 81 && op <= 90 {
+        let x = a.bits
+        let y = b.bits
+        if op == 81 { return (true, "ok", rt_bool32(x == y)) }
+        if op == 82 { return (true, "ok", rt_bool32(x != y)) }
+        if op == 83 { return (true, "ok", rt_bool32(rt_signed_lt(x, y, 64))) }
+        if op == 84 { return (true, "ok", rt_bool32(x < y)) }
+        if op == 85 { return (true, "ok", rt_bool32(rt_signed_lt(y, x, 64))) }
+        if op == 86 { return (true, "ok", rt_bool32(x > y)) }
+        if op == 87 { return (true, "ok", rt_bool32(!rt_signed_lt(y, x, 64))) }
+        if op == 88 { return (true, "ok", rt_bool32(x <= y)) }
+        if op == 89 { return (true, "ok", rt_bool32(!rt_signed_lt(x, y, 64))) }
+        return (true, "ok", rt_bool32(x >= y))
+    }
+    if op >= 103 && op <= 120 {
+        let x = a.bits & 4294967295
+        let y = b.bits & 4294967295
+        let r: u64 = 0
+        if op == 103 { r = rt_clz(x, 32) }
+        else if op == 104 { r = rt_ctz(x, 32) }
+        else if op == 105 { r = rt_popcnt(x, 32) }
+        else if op == 106 { r = (x + y) & 4294967295 }
+        else if op == 107 { r = (x + 4294967296 - y) & 4294967295 }
+        else if op == 108 { r = (x * y) & 4294967295 }
+        else if op == 109 || op == 111 {
+            let sx = rt_sign_extend(x, 32)
+            let sy = rt_sign_extend(y, 32)
+            if sy == 0 { return (false, "integer_divide_by_zero", zero) }
+            if op == 109 {
+                if sx == -2147483648 && sy == -1 { return (false, "integer_overflow", zero) }
+                r = rt_i64_to_bits(sx / sy) & 4294967295
+            } else {
+                if sx == -2147483648 && sy == -1 { r = 0 } else { r = rt_i64_to_bits(sx % sy) & 4294967295 }
+            }
+        }
+        else if op == 110 {
+            if y == 0 { return (false, "integer_divide_by_zero", zero) }
+            r = x / y
+        }
+        else if op == 112 {
+            if y == 0 { return (false, "integer_divide_by_zero", zero) }
+            r = x % y
+        }
+        else if op == 113 { r = x & y }
+        else if op == 114 { r = x | y }
+        else if op == 115 { r = x ^ y }
+        else if op == 116 { r = (x << (y % 32)) & 4294967295 }
+        else if op == 117 { r = rt_i64_to_bits(rt_sign_extend(x, 32) >> (y % 32).to_i64()) & 4294967295 }
+        else if op == 118 { r = x >> (y % 32) }
+        else if op == 119 { r = rt_rotl(x, y, 32) }
+        else if op == 120 { r = rt_rotr(x, y, 32) }
+        return (true, "ok", WasmValue { kind: 32, bits: r & 4294967295 })
+    }
+    if op >= 121 && op <= 138 {
+        let x = a.bits
+        let y = b.bits
+        let r: u64 = 0
+        if op == 121 { r = rt_clz(x, 64) }
+        else if op == 122 { r = rt_ctz(x, 64) }
+        else if op == 123 { r = rt_popcnt(x, 64) }
+        else if op == 124 { r = rt_wrap_add64(x, y) }
+        else if op == 125 { r = rt_wrap_sub64(x, y) }
+        else if op == 126 { r = rt_wrap_mul64(x, y) }
+        else if op == 127 || op == 129 {
+            let sx = rt_bits_to_i64(x)
+            let sy = rt_bits_to_i64(y)
+            if sy == 0 { return (false, "integer_divide_by_zero", zero) }
+            if op == 127 {
+                if sx == -9223372036854775807 - 1 && sy == -1 { return (false, "integer_overflow", zero) }
+                r = rt_i64_to_bits(sx / sy)
+            } else {
+                if sx == -9223372036854775807 - 1 && sy == -1 { r = 0 } else { r = rt_i64_to_bits(sx % sy) }
+            }
+        }
+        else if op == 128 {
+            if y == 0 { return (false, "integer_divide_by_zero", zero) }
+            r = x / y
+        }
+        else if op == 130 {
+            if y == 0 { return (false, "integer_divide_by_zero", zero) }
+            r = x % y
+        }
+        else if op == 131 { r = x & y }
+        else if op == 132 { r = x | y }
+        else if op == 133 { r = x ^ y }
+        else if op == 134 { r = x << (y % 64) }
+        else if op == 135 { r = rt_i64_to_bits(rt_bits_to_i64(x) >> (y % 64).to_i64()) }
+        else if op == 136 { r = x >> (y % 64) }
+        else if op == 137 { r = rt_rotl(x, y, 64) }
+        else if op == 138 { r = rt_rotr(x, y, 64) }
+        return (true, "ok", WasmValue { kind: 64, bits: r })
+    }
+    if op == 167 { return (true, "ok", WasmValue { kind: 32, bits: a.bits & 4294967295 }) }
+    if op == 172 { return (true, "ok", WasmValue { kind: 64, bits: rt_i64_to_bits(rt_sign_extend(a.bits, 32)) }) }
+    if op == 173 { return (true, "ok", WasmValue { kind: 64, bits: a.bits & 4294967295 }) }
+    if op == 192 { return (true, "ok", WasmValue { kind: 32, bits: rt_i64_to_bits(rt_sign_extend(a.bits, 8)) & 4294967295 }) }
+    if op == 193 { return (true, "ok", WasmValue { kind: 32, bits: rt_i64_to_bits(rt_sign_extend(a.bits, 16)) & 4294967295 }) }
+    if op == 194 { return (true, "ok", WasmValue { kind: 64, bits: rt_i64_to_bits(rt_sign_extend(a.bits, 8)) }) }
+    if op == 195 { return (true, "ok", WasmValue { kind: 64, bits: rt_i64_to_bits(rt_sign_extend(a.bits, 16)) }) }
+    if op == 196 { return (true, "ok", WasmValue { kind: 64, bits: rt_i64_to_bits(rt_sign_extend(a.bits, 32)) }) }
+    (false, "unsupported_opcode", zero)
+}
+
+struct RtCtrl {
+    priv kind: u64
+    priv arity: u64
+    priv height: u64
+    priv start_pc: u64
+    priv end_pc: u64
+}
+
+fn rt_pop_value(mut stack: Vec<WasmValue>) -> (bool, WasmValue) {
+    if stack.len() == 0 { return (false, WasmValue { kind: 32, bits: 0 }) }
+    let v = stack[stack.len() - 1].clone()
+    stack.truncate(stack.len() - 1)
+    (true, v)
+}
+
+// Take the top arity values, truncate to height, push them back.
+// Returns the preserved values (for function return).
+fn rt_unwind(mut stack: Vec<WasmValue>, height: u64, arity: u64) -> Vec<WasmValue> {
+    let kept: Vec<WasmValue> = Vec.new<WasmValue>()
+    let base = stack.len() - arity
+    let i: u64 = 0
+    loop {
+        if i >= arity { break }
+        kept.push(stack[base + i].clone())
+        i = i + 1
+    }
+    stack.truncate(height)
+    for v in kept.clone() { stack.push(v.clone()) }
+    kept
+}
+
+fn WasmInstance.exec_func(mut inst: WasmInstance, func_idx: u64, args: Vec<WasmValue>, depth: u64) -> RuntimeResult {
+    if depth > inst.limits.max_call_depth { return rt_fail("call_depth_exceeded") }
+    let func = inst.module.functions[func_idx].clone()
+    let ftype = inst.module.types[func.type_idx].clone()
+    let locals: Vec<WasmValue> = Vec.new<WasmValue>()
+    for arg in args { locals.push(arg.clone()) }
+    for kind in func.locals { locals.push(WasmValue { kind: kind, bits: 0 }) }
+    let stack: Vec<WasmValue> = Vec.new<WasmValue>()
+    let ctrls: Vec<RtCtrl> = Vec.new<RtCtrl>()
+    ctrls.push(RtCtrl { kind: 0, arity: ftype.results.len(), height: 0, start_pc: 0, end_pc: func.instrs.len() - 1 })
+    let pc: u64 = 0
+    loop {
+        if pc >= func.instrs.len() { return rt_fail("missing_function_end") }
+        if inst.fuel_left == 0 { return rt_fail("fuel_exhausted") }
+        inst.fuel_left = inst.fuel_left - 1
+        let ins = func.instrs[pc].clone()
+        let op = ins.op
+        if op == 0 {
+            return rt_fail("unreachable")
+        } else if op == 1 {
+            pc = pc + 1
+        } else if op == 2 || op == 3 {
+            let arity = if ins.a == 0 { 0 } else { 1 }
+            ctrls.push(RtCtrl { kind: op, arity: arity, height: stack.len(), start_pc: pc, end_pc: ins.end_pc.to_u64() })
+            pc = pc + 1
+        } else if op == 4 {
+            let cond = rt_pop_value(mut stack)
+            if !cond.0 { return rt_fail("stack_underflow") }
+            let arity = if ins.a == 0 { 0 } else { 1 }
+            if cond.1.bits != 0 {
+                ctrls.push(RtCtrl { kind: 4, arity: arity, height: stack.len(), start_pc: pc, end_pc: ins.end_pc.to_u64() })
+                pc = pc + 1
+            } else if ins.else_pc >= 0 {
+                ctrls.push(RtCtrl { kind: 4, arity: arity, height: stack.len(), start_pc: pc, end_pc: ins.end_pc.to_u64() })
+                pc = ins.else_pc.to_u64() + 1
+            } else {
+                pc = ins.end_pc.to_u64() + 1
+            }
+        } else if op == 5 {
+            // Reached only by falling through the then-branch.
+            let ctrl = ctrls[ctrls.len() - 1].clone()
+            ctrls.truncate(ctrls.len() - 1)
+            pc = ctrl.end_pc + 1
+        } else if op == 11 {
+            if ctrls.len() == 1 {
+                let kept = rt_unwind(mut stack, 0, ftype.results.len())
+                return rt_ok(kept)
+            }
+            ctrls.truncate(ctrls.len() - 1)
+            pc = pc + 1
+        } else if op == 12 || op == 13 || op == 14 || op == 15 {
+            let depth_want: u64 = 0
+            let take: bool = true
+            if op == 15 {
+                depth_want = ctrls.len() - 1
+            } else if op == 12 {
+                depth_want = ins.a
+            } else if op == 13 {
+                let cond = rt_pop_value(mut stack)
+                if !cond.0 { return rt_fail("stack_underflow") }
+                take = cond.1.bits != 0
+                depth_want = ins.a
+            } else {
+                let index = rt_pop_value(mut stack)
+                if !index.0 { return rt_fail("stack_underflow") }
+                if index.1.bits < ins.targets.len() {
+                    depth_want = ins.targets[index.1.bits]
+                } else {
+                    depth_want = ins.a
+                }
+            }
+            if !take {
+                pc = pc + 1
+            } else {
+                if depth_want >= ctrls.len() { return rt_fail("branch_depth_too_large") }
+                let target_idx = ctrls.len() - 1 - depth_want
+                let target = ctrls[target_idx].clone()
+                if target.kind == 0 {
+                    let kept = rt_unwind(mut stack, 0, target.arity)
+                    return rt_ok(kept)
+                }
+                let arity = if target.kind == 3 { 0 } else { target.arity }
+                let _ = rt_unwind(mut stack, target.height, arity)
+                if target.kind == 3 {
+                    ctrls.truncate(target_idx + 1)
+                    pc = target.start_pc + 1
+                } else {
+                    ctrls.truncate(target_idx)
+                    pc = target.end_pc + 1
+                }
+            }
+        } else if op == 16 {
+            let callee_type = inst.module.types[inst.module.func_types[ins.a]].clone()
+            let call_args: Vec<WasmValue> = Vec.new<WasmValue>()
+            let i: u64 = 0
+            loop {
+                if i >= callee_type.params.len() { break }
+                call_args.push(WasmValue { kind: 32, bits: 0 })
+                i = i + 1
+            }
+            i = callee_type.params.len()
+            loop {
+                if i == 0 { break }
+                i = i - 1
+                let v = rt_pop_value(mut stack)
+                if !v.0 { return rt_fail("stack_underflow") }
+                call_args[i] = v.1
+            }
+            let result = inst.exec_func(ins.a, call_args, depth + 1)
+            if !result.ok { return result }
+            for v in result.values {
+                if stack.len() >= inst.limits.max_stack { return rt_fail("stack_too_deep") }
+                stack.push(v.clone())
+            }
+            pc = pc + 1
+        } else if op == 26 {
+            if !rt_pop_value(mut stack).0 { return rt_fail("stack_underflow") }
+            pc = pc + 1
+        } else if op == 27 {
+            let cond = rt_pop_value(mut stack)
+            let first = rt_pop_value(mut stack)
+            let second = rt_pop_value(mut stack)
+            if !cond.0 || !first.0 || !second.0 { return rt_fail("stack_underflow") }
+            stack.push(if cond.1.bits != 0 { second.1 } else { first.1 })
+            pc = pc + 1
+        } else if op == 32 {
+            if stack.len() >= inst.limits.max_stack { return rt_fail("stack_too_deep") }
+            stack.push(locals[ins.a].clone())
+            pc = pc + 1
+        } else if op == 33 {
+            let v = rt_pop_value(mut stack)
+            if !v.0 { return rt_fail("stack_underflow") }
+            locals[ins.a] = v.1
+            pc = pc + 1
+        } else if op == 34 {
+            if stack.len() == 0 { return rt_fail("stack_underflow") }
+            locals[ins.a] = stack[stack.len() - 1].clone()
+            pc = pc + 1
+        } else if op == 35 {
+            if stack.len() >= inst.limits.max_stack { return rt_fail("stack_too_deep") }
+            stack.push(inst.globals[ins.a].clone())
+            pc = pc + 1
+        } else if op == 36 {
+            let v = rt_pop_value(mut stack)
+            if !v.0 { return rt_fail("stack_underflow") }
+            inst.globals[ins.a] = v.1
+            pc = pc + 1
+        } else if rt_is_load(op) {
+            let addr = rt_pop_value(mut stack)
+            if !addr.0 { return rt_fail("stack_underflow") }
+            let width = rt_mem_width(op)
+            let effective = addr.1.bits + ins.a
+            if effective < addr.1.bits || effective > inst.memory.len() || width > inst.memory.len() - effective {
+                return rt_fail("out_of_bounds_memory")
+            }
+            let raw: u64 = 0
+            let i: u64 = 0
+            loop {
+                if i >= width { break }
+                raw = raw | (inst.memory[effective + i] << (i * 8))
+                i = i + 1
+            }
+            let kind = if op == 41 || (op >= 48 && op <= 53) { 64 } else { 32 }
+            let signed = op == 44 || op == 46 || op == 48 || op == 50 || op == 52
+            let bits = if signed {
+                rt_i64_to_bits(rt_sign_extend(raw, width * 8)) & rt_mask(kind)
+            } else {
+                raw & rt_mask(kind)
+            }
+            if stack.len() >= inst.limits.max_stack { return rt_fail("stack_too_deep") }
+            stack.push(WasmValue { kind: kind, bits: bits })
+            pc = pc + 1
+        } else if rt_is_store(op) {
+            let value = rt_pop_value(mut stack)
+            let addr = rt_pop_value(mut stack)
+            if !value.0 || !addr.0 { return rt_fail("stack_underflow") }
+            let width = rt_mem_width(op)
+            let effective = addr.1.bits + ins.a
+            if effective < addr.1.bits || effective > inst.memory.len() || width > inst.memory.len() - effective {
+                return rt_fail("out_of_bounds_memory")
+            }
+            let i: u64 = 0
+            loop {
+                if i >= width { break }
+                inst.memory[effective + i] = (value.1.bits >> (i * 8)) & 255
+                i = i + 1
+            }
+            pc = pc + 1
+        } else if op == 63 {
+            if stack.len() >= inst.limits.max_stack { return rt_fail("stack_too_deep") }
+            stack.push(WasmValue { kind: 32, bits: inst.memory.len() / 65536 })
+            pc = pc + 1
+        } else if op == 64 {
+            let delta = rt_pop_value(mut stack)
+            if !delta.0 { return rt_fail("stack_underflow") }
+            let old_pages = inst.memory.len() / 65536
+            let want = delta.1.bits & 4294967295
+            let cap = if inst.module.memory_maximum < inst.limits.max_memory_pages {
+                inst.module.memory_maximum
+            } else {
+                inst.limits.max_memory_pages
+            }
+            // Growth pays fuel per page up front; when fuel cannot
+            // pay, growth fails as -1 instead of allocating free.
+            let fuel_cost = want * 1024
+            if want > cap || old_pages + want > cap || fuel_cost > inst.fuel_left {
+                stack.push(WasmValue { kind: 32, bits: 4294967295 })
+            } else {
+                inst.fuel_left = inst.fuel_left - fuel_cost
+                let add = want * 65536
+                let i: u64 = 0
+                loop {
+                    if i >= add { break }
+                    inst.memory.push(0)
+                    i = i + 1
+                }
+                stack.push(WasmValue { kind: 32, bits: old_pages })
+            }
+            pc = pc + 1
+        } else if op == 65 {
+            if stack.len() >= inst.limits.max_stack { return rt_fail("stack_too_deep") }
+            stack.push(WasmValue { kind: 32, bits: ins.a & 4294967295 })
+            pc = pc + 1
+        } else if op == 66 {
+            if stack.len() >= inst.limits.max_stack { return rt_fail("stack_too_deep") }
+            stack.push(WasmValue { kind: 64, bits: ins.a })
+            pc = pc + 1
+        } else {
+            let sig = rt_numeric_sig(op)
+            if !sig.0 { return rt_fail("unsupported_opcode") }
+            let b = WasmValue { kind: 32, bits: 0 }
+            let a = WasmValue { kind: 32, bits: 0 }
+            if sig.1.len() == 2 {
+                let bv = rt_pop_value(mut stack)
+                let av = rt_pop_value(mut stack)
+                if !bv.0 || !av.0 { return rt_fail("stack_underflow") }
+                b = bv.1
+                a = av.1
+            } else {
+                let av = rt_pop_value(mut stack)
+                if !av.0 { return rt_fail("stack_underflow") }
+                a = av.1
+            }
+            let result = rt_numeric(op, a, b)
+            if !result.0 { return rt_fail(result.1) }
+            if stack.len() >= inst.limits.max_stack { return rt_fail("stack_too_deep") }
+            stack.push(result.2)
+            pc = pc + 1
+        }
+    }
+    rt_fail("missing_function_end")
+}
+
+/// Call an exported function by name. Argument count and kinds must
+/// match the declared type exactly. Any trap (including fuel
+/// exhaustion) discards the instance; later calls refuse as
+/// instance_discarded. Fuel persists across calls.
+pub fn WasmInstance.call_export(mut inst: WasmInstance, name: str, args: Vec<WasmValue>) -> RuntimeResult {
+    if !inst.valid { return rt_fail(inst.invalid_reason) }
+    if inst.discarded { return rt_fail("instance_discarded") }
+    let found: i64 = -1
+    for e in inst.module.exports {
+        if e.kind == 0 && e.name == name { found = e.index.to_i64() }
+    }
+    if found < 0 { return rt_fail("export_not_found") }
+    let func_idx = found.to_u64()
+    let ftype = inst.module.types[inst.module.func_types[func_idx]].clone()
+    if args.len() != ftype.params.len() { return rt_fail("argument_count_mismatch") }
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if args[i].kind != ftype.params[i] { return rt_fail("argument_type_mismatch") }
+        i = i + 1
+    }
+    let result = inst.exec_func(func_idx, args, 1)
+    if !result.ok {
+        inst.discarded = true
+        inst.trap_reason = result.reason.clone()
+    }
+    result
+}

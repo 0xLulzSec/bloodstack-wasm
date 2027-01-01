@@ -18,6 +18,7 @@ security audit of your own code.
 Report it privately through GitHub private vulnerability reporting
 for this repository:
 <https://github.com/0xLulzSec/bloodstack-wasm/security/advisories/new>
+or by email to <anonymous@rebirth666.com>.
 
 A useful report includes:
 
@@ -71,6 +72,7 @@ Targets for an independently maintained project, not an SLA:
 - FFI / native bridges: declared FFI symbols only: `sandbox_abi_version`, `sandbox_action_valid` (see `package.blood`)
 - Dependencies: none (`deps: []`)
 - External services / data leaving the machine: none
+- Host runtime (`runtime.blood`): zero-import interpreter; guest code gets no host authority, and fuel/memory/stack/call-depth bounds are mandatory (no unlimited form)
 
 Anything beyond this declared surface is a defect; report it as above.
 

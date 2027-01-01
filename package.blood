@@ -1,7 +1,7 @@
 /// Capability-based sandbox policy engine for WebAssembly guests: allow/deny rules for filesystem, network, and environment access, resource limits, and an audit log, in pure Blood.
 Package {
     name: "bloodstack_wasm"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     ffi: Ffi { symbols: ["sandbox_abi_version", "sandbox_action_valid"] }
     deps: []

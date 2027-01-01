@@ -2201,3 +2201,179 @@ test "qc2 wasm04 fold and reserved names cover ticket spellings" {
     let _ = sandbox.check(Action.FsRead, "/data/a\u{1b}[31m", 1, 8)
     assert !sandbox.render_audit().contains("\u{1b}")
 }
+
+// ---- host runtime (interpreter) tests ----
+fn rt_module_add() -> Vec<u64> { [0, 97, 115, 109, 1, 0, 0, 0, 1, 7, 1, 96, 2, 127, 127, 1, 127, 3, 2, 1, 0, 7, 7, 1, 3, 97, 100, 100, 0, 0, 10, 9, 1, 7, 0, 32, 0, 32, 1, 106, 11] }
+fn rt_module_fact() -> Vec<u64> { [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 7, 8, 1, 4, 102, 97, 99, 116, 0, 0, 10, 23, 1, 21, 0, 32, 0, 69, 4, 127, 65, 1, 5, 32, 0, 32, 0, 65, 1, 107, 16, 0, 108, 11, 11] }
+fn rt_module_sum() -> Vec<u64> { [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 7, 7, 1, 3, 115, 117, 109, 0, 0, 10, 37, 1, 35, 1, 2, 127, 2, 64, 3, 64, 32, 2, 32, 0, 78, 13, 1, 32, 1, 32, 2, 106, 33, 1, 32, 2, 65, 1, 106, 33, 2, 12, 0, 11, 11, 32, 1, 11] }
+fn rt_module_mem() -> Vec<u64> { [0, 97, 115, 109, 1, 0, 0, 0, 1, 16, 3, 96, 0, 1, 127, 96, 1, 127, 1, 127, 96, 2, 127, 127, 1, 127, 3, 7, 6, 0, 1, 2, 0, 1, 0, 5, 4, 1, 1, 1, 2, 6, 6, 1, 127, 1, 65, 7, 11, 7, 47, 7, 5, 102, 105, 114, 115, 116, 0, 0, 4, 103, 114, 111, 119, 0, 1, 4, 112, 111, 107, 101, 0, 2, 1, 103, 0, 3, 4, 115, 101, 116, 103, 0, 4, 4, 115, 105, 122, 101, 0, 5, 3, 109, 101, 109, 2, 0, 10, 50, 6, 7, 0, 65, 0, 45, 0, 0, 11, 6, 0, 32, 0, 64, 0, 11, 14, 0, 32, 0, 32, 1, 58, 0, 0, 32, 0, 45, 0, 0, 11, 4, 0, 35, 0, 11, 8, 0, 32, 0, 36, 0, 35, 0, 11, 4, 0, 63, 0, 11, 11, 8, 1, 0, 65, 0, 11, 2, 72, 105] }
+fn rt_module_spin() -> Vec<u64> { [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 8, 1, 4, 115, 112, 105, 110, 0, 0, 10, 9, 1, 7, 0, 3, 64, 12, 0, 11, 11] }
+fn rt_module_traps() -> Vec<u64> { [0, 97, 115, 109, 1, 0, 0, 0, 1, 14, 3, 96, 2, 127, 127, 1, 127, 96, 0, 0, 96, 0, 1, 127, 3, 5, 4, 0, 1, 2, 1, 5, 4, 1, 1, 1, 1, 7, 26, 4, 3, 100, 105, 118, 0, 0, 4, 98, 111, 111, 109, 0, 1, 3, 111, 111, 98, 0, 2, 3, 114, 101, 99, 0, 3, 10, 28, 4, 7, 0, 32, 0, 32, 1, 109, 11, 3, 0, 0, 11, 9, 0, 65, 128, 128, 4, 40, 2, 0, 11, 4, 0, 16, 3, 11] }
+fn rt_module_i64() -> Vec<u64> { [0, 97, 115, 109, 1, 0, 0, 0, 1, 12, 2, 96, 2, 126, 126, 1, 126, 96, 1, 127, 1, 126, 3, 3, 2, 0, 1, 7, 15, 2, 5, 109, 117, 108, 54, 52, 0, 0, 3, 101, 120, 116, 0, 1, 10, 15, 2, 7, 0, 32, 0, 32, 1, 126, 11, 5, 0, 32, 0, 172, 11] }
+fn rt_module_bt() -> Vec<u64> { [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 7, 8, 1, 4, 112, 105, 99, 107, 0, 0, 10, 29, 1, 27, 0, 2, 64, 2, 64, 2, 64, 32, 0, 14, 3, 0, 1, 2, 2, 11, 65, 10, 15, 11, 65, 20, 15, 11, 65, 30, 11] }
+
+fn rt_call_i32(mut inst: WasmInstance, name: str, args: Vec<WasmValue>) -> i64 {
+    let result = inst.call_export(name, args)
+    assert result.ok()
+    result.values()[0].as_i32()
+}
+
+test "runtime executes exported add fact sum and br_table" {
+    let add = wasm_instantiate(rt_module_add(), RuntimeLimits.default())
+    assert add.is_valid()
+    assert add.exported_functions().len() == 1
+    assert rt_call_i32(mut add, "add", [wasm_i32(40), wasm_i32(2)]) == 42
+    assert rt_call_i32(mut add, "add", [wasm_i32(4294967295), wasm_i32(1)]) == 0
+    let fact = wasm_instantiate(rt_module_fact(), RuntimeLimits.default())
+    assert rt_call_i32(mut fact, "fact", [wasm_i32(5)]) == 120
+    let sum = wasm_instantiate(rt_module_sum(), RuntimeLimits.default())
+    assert rt_call_i32(mut sum, "sum", [wasm_i32(10)]) == 45
+    assert rt_call_i32(mut sum, "sum", [wasm_i32(0)]) == 0
+    let pick = wasm_instantiate(rt_module_bt(), RuntimeLimits.default())
+    assert rt_call_i32(mut pick, "pick", [wasm_i32(0)]) == 10
+    assert rt_call_i32(mut pick, "pick", [wasm_i32(1)]) == 20
+    assert rt_call_i32(mut pick, "pick", [wasm_i32(99)]) == 30
+}
+
+test "runtime memory data globals and bounded growth" {
+    let inst = wasm_instantiate(rt_module_mem(), RuntimeLimits.default())
+    assert inst.is_valid()
+    assert inst.memory_pages() == 1
+    assert inst.memory_byte(0) == 72
+    assert inst.memory_byte(1) == 105
+    assert inst.memory_byte(65536) == -1
+    assert rt_call_i32(mut inst, "first", []) == 72
+    assert rt_call_i32(mut inst, "g", []) == 7
+    assert rt_call_i32(mut inst, "setg", [wasm_i32(41)]) == 41
+    assert rt_call_i32(mut inst, "g", []) == 41
+    assert rt_call_i32(mut inst, "poke", [wasm_i32(5), wasm_i32(99)]) == 99
+    assert inst.memory_byte(5) == 99
+    assert rt_call_i32(mut inst, "size", []) == 1
+    assert rt_call_i32(mut inst, "grow", [wasm_i32(1)]) == 1
+    assert rt_call_i32(mut inst, "size", []) == 2
+    // Declared maximum is 2 pages: further growth fails as -1,
+    // it does not trap and does not allocate.
+    assert rt_call_i32(mut inst, "grow", [wasm_i32(1)]) == -1
+    assert rt_call_i32(mut inst, "grow", [wasm_i32(4294967295)]) == -1
+    assert inst.memory_pages() == 2
+    assert !inst.is_discarded()
+}
+
+test "runtime i64 arithmetic wraps and sign extends" {
+    let inst = wasm_instantiate(rt_module_i64(), RuntimeLimits.default())
+    let big = inst.call_export("mul64", [wasm_i64(18446744073709551615), wasm_i64(2)])
+    assert big.ok()
+    assert big.values()[0].kind() == 64
+    assert big.values()[0].as_i64() == -2
+    let ext = inst.call_export("ext", [wasm_i32(4294967295)])
+    assert ext.ok()
+    assert ext.values()[0].as_i64() == -1
+}
+
+test "runtime fuel exhaustion traps discards and persists" {
+    let limits = RuntimeLimits.default().with_fuel(1000)
+    let inst = wasm_instantiate(rt_module_spin(), limits)
+    assert inst.is_valid()
+    let result = inst.call_export("spin", [])
+    assert !result.ok()
+    assert result.reason() == "fuel_exhausted"
+    assert result.values().len() == 0
+    assert inst.is_discarded()
+    assert inst.trap_reason() == "fuel_exhausted"
+    assert inst.fuel_left() == 0
+    let again = inst.call_export("spin", [])
+    assert !again.ok()
+    assert again.reason() == "instance_discarded"
+    // Fuel is a per-instance budget across calls, not per call.
+    let add = wasm_instantiate(rt_module_add(), RuntimeLimits.default().with_fuel(9))
+    assert rt_call_i32(mut add, "add", [wasm_i32(1), wasm_i32(2)]) == 3
+    assert rt_call_i32(mut add, "add", [wasm_i32(3), wasm_i32(4)]) == 7
+    let third = add.call_export("add", [wasm_i32(5), wasm_i32(6)])
+    assert !third.ok()
+    assert third.reason() == "fuel_exhausted"
+}
+
+test "runtime traps are fail closed" {
+    let div = wasm_instantiate(rt_module_traps(), RuntimeLimits.default())
+    assert rt_call_i32(mut div, "div", [wasm_i32(7), wasm_i32(2)]) == 3
+    let by_zero = div.call_export("div", [wasm_i32(7), wasm_i32(0)])
+    assert !by_zero.ok()
+    assert by_zero.reason() == "integer_divide_by_zero"
+    assert div.is_discarded()
+    let overflow = wasm_instantiate(rt_module_traps(), RuntimeLimits.default())
+    let ov = overflow.call_export("div", [wasm_i32(2147483648), wasm_i32(4294967295)])
+    assert !ov.ok()
+    assert ov.reason() == "integer_overflow"
+    let boom = wasm_instantiate(rt_module_traps(), RuntimeLimits.default())
+    assert boom.call_export("boom", []).reason() == "unreachable"
+    let oob = wasm_instantiate(rt_module_traps(), RuntimeLimits.default())
+    assert oob.call_export("oob", []).reason() == "out_of_bounds_memory"
+    let rec = wasm_instantiate(rt_module_traps(), RuntimeLimits.default().with_max_call_depth(8))
+    assert rec.call_export("rec", []).reason() == "call_depth_exceeded"
+}
+
+test "runtime call boundary refuses bad name and arguments" {
+    let inst = wasm_instantiate(rt_module_add(), RuntimeLimits.default())
+    assert inst.call_export("nope", []).reason() == "export_not_found"
+    assert inst.call_export("add", [wasm_i32(1)]).reason() == "argument_count_mismatch"
+    assert inst.call_export("add", [wasm_i64(1), wasm_i32(2)]).reason() == "argument_type_mismatch"
+    // Boundary refusals are host errors, not guest traps.
+    assert !inst.is_discarded()
+    assert rt_call_i32(mut inst, "add", [wasm_i32(20), wasm_i32(22)]) == 42
+}
+
+test "runtime refuses malformed and unsupported modules" {
+    let bad_magic = rt_module_add()
+    bad_magic[1] = 98
+    assert wasm_instantiate(bad_magic, RuntimeLimits.default()).invalid_reason() == "bad_magic"
+    let truncated = rt_module_add()
+    truncated.truncate(20)
+    assert !wasm_instantiate(truncated, RuntimeLimits.default()).is_valid()
+    let byte_range = rt_module_add()
+    byte_range[8] = 256
+    assert wasm_instantiate(byte_range, RuntimeLimits.default()).invalid_reason() == "byte_out_of_range"
+    // Import section (id 2, one entry) inserted after the header.
+    let with_import: Vec<u64> = [0, 97, 115, 109, 1, 0, 0, 0, 2, 1, 1]
+    assert wasm_instantiate(with_import, RuntimeLimits.default()).invalid_reason() == "imports_refused"
+    // Start section refused rather than auto-executed.
+    let with_start: Vec<u64> = [0, 97, 115, 109, 1, 0, 0, 0, 8, 1, 0]
+    assert wasm_instantiate(with_start, RuntimeLimits.default()).invalid_reason() == "start_section_refused"
+    // Unknown opcode 0xff in the add body.
+    let bad_op = rt_module_add()
+    bad_op[39] = 255
+    assert wasm_instantiate(bad_op, RuntimeLimits.default()).invalid_reason() == "unsupported_opcode"
+    // i32.add with an empty operand stack: validation refuses.
+    let underflow: Vec<u64> = [0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0, 10, 5, 1, 3, 0, 106, 11]
+    assert wasm_instantiate(underflow, RuntimeLimits.default()).invalid_reason() == "type_mismatch"
+    // Branch depth past every enclosing frame.
+    let bad_branch: Vec<u64> = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 12, 5, 11]
+    assert wasm_instantiate(bad_branch, RuntimeLimits.default()).invalid_reason() == "branch_depth_too_large"
+    // Duplicate export names.
+    let dup: Vec<u64> = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 9, 2, 1, 97, 0, 0, 1, 97, 0, 0, 10, 4, 1, 2, 0, 11]
+    assert wasm_instantiate(dup, RuntimeLimits.default()).invalid_reason() == "duplicate_export"
+}
+
+test "runtime memory bounds are fail closed at instantiate" {
+    // Memory without a declared maximum.
+    let no_max: Vec<u64> = [0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1]
+    assert wasm_instantiate(no_max, RuntimeLimits.default()).invalid_reason() == "memory_maximum_required"
+    // Declared maximum past the caller cap.
+    let over_cap: Vec<u64> = [0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 99]
+    assert wasm_instantiate(over_cap, RuntimeLimits.default()).invalid_reason() == "memory_pages_over_cap"
+    // Initial past the caller cap even with a maximum present.
+    let mem = rt_module_mem()
+    let tight = RuntimeLimits.default().with_max_memory_pages(1)
+    assert wasm_instantiate(mem, tight).invalid_reason() == "memory_pages_over_cap"
+    // Data segment past initial memory.
+    let data_oob: Vec<u64> = [0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1, 11, 9, 1, 0, 65, 128, 128, 4, 11, 1, 65]
+    assert wasm_instantiate(data_oob, RuntimeLimits.default()).invalid_reason() == "data_out_of_bounds"
+}
+
+test "runtime limits have no unlimited form" {
+    assert wasm_instantiate(rt_module_add(), RuntimeLimits.default().with_fuel(0)).invalid_reason() == "invalid_limits"
+    assert wasm_instantiate(rt_module_add(), RuntimeLimits.default().with_max_memory_pages(0)).invalid_reason() == "invalid_limits"
+    assert wasm_instantiate(rt_module_add(), RuntimeLimits.default().with_max_memory_pages(257)).invalid_reason() == "invalid_limits"
+    assert wasm_instantiate(rt_module_add(), RuntimeLimits.default().with_max_module_bytes(10)).invalid_reason() == "module_too_large"
+    assert RuntimeLimits.default().fuel() > 0
+    assert runtime_max_memory_pages() == 256
+}

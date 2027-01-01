@@ -7,7 +7,10 @@ a directory it may read, a host it may dial, a few environment
 variables it may see — and a complete record of everything it
 attempted. This package is the decision layer of that sandbox: a pure
 Blood policy engine the host consults before servicing any guest host
-call. Execution itself belongs to a WebAssembly runtime; this design
+call, plus a fail-closed host runtime (`runtime.blood`, a core
+integer-subset interpreter with mandatory fuel/memory bounds and
+zero imports) for guests that need no host services. Guests that do
+need services run on a full runtime behind the shim; this design
 covers where the policy engine sits, what the Blood Wasm targets can
 do today, and how the two meet.
 
@@ -191,7 +194,8 @@ alone:
 1. ~~**Host shim reference.**~~ Done: `HostShim` in `shim.blood`
    (resolved path/connect, per-chunk charging, stdio, fuel/memory,
    trap discard), exercised by negative tests. Wiring it to a real
-   runtime's imports remains integrator work.
+   runtime's imports remains integrator work; zero-import guests
+   run on the built-in interpreter instead.
 2. **Policy serialization.** A text form for policies and limits so
    grants can live in configuration, with the same build-time pattern
    validation on load.
