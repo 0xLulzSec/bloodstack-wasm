@@ -102,7 +102,9 @@ a bounded audit log.
   embedded destination under either spelling. An allow rule
   naming a metadata endpoint (including an exact `/128` NAT64
   embedding of one) is refused when the policy is built. Loopback, private, link-local, CGNAT, documentation,
-  multicast, and reserved addresses (including `3fff::/20`
+  multicast, the IANA special-purpose IPv4 /24s (`192.31.196.0/24`,
+  `192.52.193.0/24`, `192.12.109.0/24`, `192.175.48.0/24`), and
+  reserved addresses (including `3fff::/20`
   documentation, `5f00::/16` SRv6, and `2001::/23` protocol
   assignments; only global unicast `2000::/3` can be public at
   all, so reserved space such as `4000::/3` is non-public) — and
@@ -328,7 +330,14 @@ blood build --target wasm32-wasip1 -o sandbox-wasi.wasm
 ```
 
 `examples/host.mjs` instantiates the guest module in Node with an
-empty import object and probes the ABI exports.
+empty import object and probes the ABI exports, but never on the
+host's main thread: it caps the module size, requires zero imports
+and a declared memory maximum within 256 pages, checks the ABI
+exports exist, and runs instantiation in a worker thread under V8
+resource limits with a 5-second wall-clock kill, so a guest whose
+constructors loop forever or whose memory grows without bound
+cannot hang or OOM the host. Node has no fuel metering; a
+production host should use a runtime with fuel/epoch interruption.
 
 ## Limits of this package
 

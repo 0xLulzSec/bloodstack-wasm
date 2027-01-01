@@ -307,31 +307,43 @@ pub fn Policy.deny(mut p: Policy, action: Action, pattern: str) -> bool {
     p.add(Effect.Deny, action, pattern)
 }
 
+// The allow_* helpers are the narrow-grant spelling: they refuse
+// the bare "*" wildcard, so a caller who meant one prefix, host,
+// name, or stream cannot silently grant everything by passing
+// "*". A deliberate wildcard uses Policy.allow(action, "*"),
+// where the breadth is explicit at the call site.
 pub fn Policy.allow_fs_read(mut p: Policy, prefix: str) -> bool {
+    if prefix == "*" { return false }
     p.allow(Action.FsRead, prefix)
 }
 
 pub fn Policy.allow_fs_write(mut p: Policy, prefix: str) -> bool {
+    if prefix == "*" { return false }
     p.allow(Action.FsWrite, prefix)
 }
 
 pub fn Policy.allow_fs_list(mut p: Policy, prefix: str) -> bool {
+    if prefix == "*" { return false }
     p.allow(Action.FsList, prefix)
 }
 
 pub fn Policy.allow_net_connect(mut p: Policy, host_pattern: str) -> bool {
+    if host_pattern == "*" { return false }
     p.allow(Action.NetConnect, host_pattern)
 }
 
 pub fn Policy.allow_net_listen(mut p: Policy, host_pattern: str) -> bool {
+    if host_pattern == "*" { return false }
     p.allow(Action.NetListen, host_pattern)
 }
 
 pub fn Policy.allow_env(mut p: Policy, name_pattern: str) -> bool {
+    if name_pattern == "*" { return false }
     p.allow(Action.EnvRead, name_pattern)
 }
 
 pub fn Policy.allow_stdio(mut p: Policy, stream_pattern: str) -> bool {
+    if stream_pattern == "*" { return false }
     p.allow(Action.StdioWrite, stream_pattern)
 }
 
@@ -579,7 +591,10 @@ fn sha256_hex(text: str) -> str {
         buf.push_byte(hex.byte((b & 15).to_u64()))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Hex digits only, so this cannot fail; the sentinel is
+    // non-hex, so a hypothetical failure breaks audit-chain
+    // verification instead of minting an empty hash.
+    buf.to_str() ?? "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
 }
 
 fn audit_hash(prev: str, seq: u64, at_ms: u64, action: Action, resource: str,
@@ -1607,7 +1622,10 @@ fn escape_field(text: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? text.clone()
+    // Escaped output is pure ASCII, so this cannot fail; never
+    // fall back to the raw text, which would leak the very
+    // control bytes escaping exists to neutralize.
+    buf.to_str() ?? "<unrenderable>"
 }
 
 /// The canonical form of a filesystem path: percent-decoded
@@ -1698,6 +1716,12 @@ fn canonical_path(path: str) -> (str, str) {
     let decoded = percent_decode_repeated(path)
     if !decoded.1 { return ("", "encoded_path") }
     let text = decoded.0
+    // Re-check after decoding: "%25u002f" and "%25%75002f" carry no
+    // literal "%u" in the raw spelling, but percent-decoding
+    // produces "%u002f" -- exactly the legacy escape refused
+    // above. A downstream stack that then applies %u decoding
+    // would see a separator the rules never judged.
+    if has_percent_u_escape(text) { return ("", "encoded_path") }
     if has_byte(text, 0) { return ("", "nul_in_resource") }
     if has_byte(text, 92) { return ("", "backslash_in_path") }
     if !valid_utf8(text) { return ("", "bad_path_encoding") }
@@ -1938,10 +1962,11 @@ fn percent_decode_once(text: str) -> (str, bool) {
             i = i + 1
         }
     }
-    // to_str fails on invalid UTF-8; the decoded form of a
-    // non-empty path is never empty, so "" marks that failure.
-    let decoded = buf.to_str() ?? ""
-    if decoded.is_empty() && !text.is_empty() { return ("", false) }
+    // Fail closed: bytes that are not valid UTF-8 are a decode
+    // failure, never an empty-string success a scanner could
+    // wave through.
+    let decoded = buf.to_str() ?? "\u{0}\u{0}invalid-utf8"
+    if decoded == "\u{0}\u{0}invalid-utf8" { return ("", false) }
     (decoded, true)
 }
 
@@ -2081,7 +2106,11 @@ fn fold_segment(segment: str) -> str {
         buf.push_str(fold_codepoint(cp))
         i = i + width
     }
-    let folded = buf.to_str() ?? text.clone()
+    // Fold output is built from valid UTF-8 pieces, so this
+    // cannot fail; the replacement character keeps a hypothetical
+    // failure from silently reverting to the unfolded spelling a
+    // deny rule was meant to catch.
+    let folded = buf.to_str() ?? "\u{fffd}"
     // A fullwidth ';' or ':' folds to the ASCII separator above;
     // cut ";params" / ":stream" again on the folded form.
     let cut = folded.len()
@@ -3842,7 +3871,10 @@ fn latin_ext_base(offset: u64) -> str {
 fn ascii_str(cp: u64) -> str {
     let buf = std.bytes.Bytes.new()
     buf.push_byte(cp.to_u8())
-    buf.to_str() ?? ""
+    // Callers pass ASCII only; a non-ASCII byte yields the
+    // replacement character, never "" (a silently dropped
+    // character could fold a denied segment into an allowed one).
+    buf.to_str() ?? "\u{fffd}"
 }
 
 fn encode_utf8(cp: u64) -> str {
@@ -3862,7 +3894,9 @@ fn encode_utf8(cp: u64) -> str {
         buf.push_byte((128 + cp / 64 % 64).to_u8())
         buf.push_byte((128 + cp % 64).to_u8())
     }
-    buf.to_str() ?? ""
+    // Surrogate / out-of-range codepoints yield the replacement
+    // character, never "" (see ascii_str).
+    buf.to_str() ?? "\u{fffd}"
 }
 
 // Base-letter fold for the second byte of a U+00C0..U+00FF sequence
@@ -4974,6 +5008,13 @@ fn is_public_ipv4(addr: u64) -> bool {
     if a == 192 && b == 0 && (c == 0 || c == 2) { return false }
     if a == 192 && b == 88 && c == 99 { return false }
     if a == 192 && b == 168 { return false }
+    // IANA special-purpose /24s: AS112 (192.31.196, 192.12.109,
+    // 192.175.48) and AMT (192.52.193) anycast relays are not
+    // ordinary public unicast a wildcard grant should bless.
+    if a == 192 && b == 31 && c == 196 { return false }
+    if a == 192 && b == 52 && c == 193 { return false }
+    if a == 192 && b == 12 && c == 109 { return false }
+    if a == 192 && b == 175 && c == 48 { return false }
     if a == 198 && (b == 18 || b == 19) { return false }
     if a == 198 && b == 51 && c == 100 { return false }
     if a == 203 && b == 0 && c == 113 { return false }
@@ -5243,7 +5284,7 @@ fn hex_group(value: u64) -> str {
     loop {
         if remaining == 0 { break }
         let digit = remaining % 16
-        reversed.push(digits[digit..digit + 1])
+        reversed.push(ascii_str(digits.byte(digit).to_u64()))
         remaining = remaining / 16
     }
     let out = ""
@@ -5251,7 +5292,7 @@ fn hex_group(value: u64) -> str {
     loop {
         if i == 0 { break }
         i = i - 1
-        out.push(reversed[i..i + 1])
+        out.push(ascii_str(reversed.byte(i).to_u64()))
     }
     out
 }
@@ -5526,5 +5567,8 @@ fn lower(text: str) -> str {
         if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? text.clone()
+    // Lowering A-Z bytes of a valid string stays valid UTF-8;
+    // never fall back to the un-lowered text, which would undo
+    // the case fold deny matching relies on.
+    buf.to_str() ?? "\u{fffd}"
 }

@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+- QC round 2 hardening: legacy `%uXXXX` escapes produced by
+  percent-decoding itself (`%25u002f`, `%25%75002f`) are refused
+  like the literal spelling, in resources and patterns alike.
+  The narrow `allow_*` helpers refuse the bare `"*"` wildcard
+  (a deliberate wildcard uses `Policy.allow(action, "*")`).
+  The IANA special-purpose IPv4 /24s (AS112/AMT: `192.31.196.0/24`,
+  `192.52.193.0/24`, `192.12.109.0/24`, `192.175.48.0/24`) are
+  non-public. `examples/host.mjs` no longer instantiates an
+  untrusted guest on the main thread: module-size cap, zero
+  imports, declared memory maximum within 256 pages, ABI export
+  checks, and worker-thread execution under resource limits with
+  a wall-clock kill, covered by `examples/host.test.mjs` in CI.
+  Breaking: `allow_*("*")` now returns false and adds no rule;
+  paths whose percent-decoding yields a `%uXXXX` escape are
+  refused as `encoded_path`.
+
 ## [0.1.0] - 2027-01-01
 
 - Audit verification (2026-12-31 report): fullwidth capital

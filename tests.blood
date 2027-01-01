@@ -2086,3 +2086,118 @@ test "audit: fullwidth capital digit fold, budget overflow, ipv6 cidr" {
     assert net.check(Action.NetConnect, "10.2.3.4:443", 1, 1).reason == "denied_by_rule"
     assert net.check(Action.NetConnect, "[fd00::1]:443", 1, 2).reason == "denied_by_rule"
 }
+
+test "qc2 percent-u escape produced by decoding is refused" {
+    // No literal "%u" in the raw spelling: percent-decoding
+    // itself produces "%u002f", which a downstream IIS-style
+    // decoder would turn into a separator.
+    let sandbox = demo_sandbox()
+    let encoded: Vec<str> = [
+        "/data/%25u002fsecrets/key.pem",
+        "/data/%25U002Fsecrets/key.pem",
+        "/data/%25%75002fsecrets/key.pem",
+        "/data/%2525u002fsecrets/key.pem",
+        "/data/secrets%25u002fkey.pem",
+    ]
+    assert_all_reason(mut sandbox, Action.FsRead, encoded, "encoded_path", 1001)
+    assert canonical_fs_path("/data/%25u002fsecrets") is .None
+    // Patterns are judged the same way: no dead deny, no laundered allow.
+    let policy = Policy.new()
+    assert !policy.allow_fs_read("/data/%25u002fsecrets")
+    assert !policy.deny(Action.FsRead, "/data/%25u002fsecrets")
+    assert policy.rule_count() == 0
+    // Ordinary percent-decoding still canonicalizes.
+    assert sandbox.check(Action.FsRead, "/data/ok%20name.txt", 1, 2001).allowed
+}
+
+test "qc2 narrow allow helpers refuse the bare wildcard" {
+    let policy = Policy.new()
+    assert !policy.allow_fs_read("*")
+    assert !policy.allow_fs_write("*")
+    assert !policy.allow_fs_list("*")
+    assert !policy.allow_net_connect("*")
+    assert !policy.allow_net_listen("*")
+    assert !policy.allow_env("*")
+    assert !policy.allow_stdio("*")
+    assert policy.rule_count() == 0
+    // Narrow grants through the helpers still work, and the
+    // deliberate wildcard spelling stays available explicitly.
+    assert policy.allow_fs_read("/data")
+    assert policy.allow_env("APP_*")
+    assert policy.allow_net_connect("*.example.com:443")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.FsRead, "/data/x", 1, 0).allowed
+    assert !sandbox.check(Action.FsRead, "/etc/passwd", 1, 1).allowed
+    assert !sandbox.check(Action.EnvRead, "AWS_SECRET_ACCESS_KEY", 0, 2).allowed
+    let wild = Policy.new()
+    assert wild.allow(Action.FsRead, "*")
+    let wild_sandbox = Sandbox.new(wild, Limits.default(), 0)
+    assert wild_sandbox.check(Action.FsRead, "/etc/passwd", 1, 0).allowed
+}
+
+test "qc2 wasm01 byte budget trigger and wasm06 mapped cidr trigger" {
+    // WASM-01 exact trigger: total cap set, per-op cap off,
+    // second op at u64::MAX must not wrap the budget to 0.
+    let limits = Limits.unlimited().with_max_bytes_total(1000)
+    let sandbox = Sandbox.new(demo_policy(), limits, 0)
+    assert sandbox.check(Action.FsRead, "/data/a", 1, 0).allowed
+    let overflow = sandbox.check(Action.FsRead, "/data/b", 18446744073709551615, 1)
+    assert !overflow.allowed
+    assert overflow.reason == "byte_budget_exceeded"
+    assert sandbox.bytes_used() == 1
+    // WASM-06 exact trigger: exact IPv4 allow, mapped-CIDR deny.
+    let policy = Policy.new()
+    assert policy.allow_net_connect("10.0.0.1:80")
+    assert policy.deny(Action.NetConnect, "::ffff:10.0.0.0/120")
+    let net = Sandbox.new(policy, Limits.default(), 0)
+    assert net.check(Action.NetConnect, "10.0.0.1:80", 1, 0).reason == "denied_by_rule"
+    assert net.check(Action.NetConnect, "[::ffff:10.0.0.1]:80", 1, 1).reason == "denied_by_rule"
+}
+
+test "qc2 wasm05 special-use ipv4 and reserved ipv6 are non-public" {
+    let nonpublic: Vec<str> = [
+        "192.31.196.1:80",
+        "192.52.193.1:80",
+        "192.12.109.1:80",
+        "192.175.48.1:80",
+        "[4000::1]:80",
+        "[8000::1]:80",
+        "[e000::1]:80",
+        "[3fff::1]:80",
+        "[5f00::1]:80",
+        "[2001:3::1]:80",
+        "printer.corp:80",
+        "printer.lan:80",
+        "printer.home:80",
+        "printer.localdomain:80",
+        "printer.onion:80",
+    ]
+    for resource in nonpublic {
+        assert !net_host_is_public(resource)
+    }
+    let sandbox = wildcard_connect_sandbox()
+    assert_all_reason(mut sandbox, Action.NetConnect, nonpublic, "private_address", 0)
+    // Neighbours of the special /24s stay public.
+    assert net_host_is_public("192.31.197.1:80")
+    assert net_host_is_public("192.52.194.1:80")
+}
+
+test "qc2 wasm04 fold and reserved names cover ticket spellings" {
+    let policy = Policy.new()
+    assert policy.allow_fs_read("/data")
+    assert policy.deny(Action.FsRead, "/data/α-secret")
+    assert policy.deny(Action.FsRead, "/data/key")
+    assert policy.deny(Action.FsRead, "/data/ffile")
+    let sandbox = Sandbox.new(policy, Limits.default(), 0)
+    assert sandbox.check(Action.FsRead, "/data/Α-secret", 1, 0).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{212a}ey", 1, 1).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/\u{fb00}ile", 1, 2).reason == "denied_by_rule"
+    assert sandbox.check(Action.FsRead, "/data/CON.txt", 1, 3).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data/COM1", 1, 4).reason == "windows_reserved_name"
+    assert sandbox.check(Action.FsRead, "/data\u{29f6}secret", 1, 5).reason == "unicode_separator"
+    assert sandbox.check(Action.FsRead, "/data\u{fe68}secret", 1, 6).reason == "unicode_separator"
+    assert sandbox.check(Action.FsRead, "/data\u{ff61}secret", 1, 7).reason == "unicode_separator"
+    // ESC in a resource never reaches the rendered audit raw.
+    let _ = sandbox.check(Action.FsRead, "/data/a\u{1b}[31m", 1, 8)
+    assert !sandbox.render_audit().contains("\u{1b}")
+}
