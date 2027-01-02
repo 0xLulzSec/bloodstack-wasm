@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2027-01-02
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.29 to Blood 0.0.30; package patch version bumped for the 0.0.30 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ## [0.1.1] - 2027-01-01
 
 ### Changed
